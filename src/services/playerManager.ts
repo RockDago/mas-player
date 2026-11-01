@@ -83,6 +83,7 @@ class UniversalPlayerManager {
    * donc pas d'abonnement à tenir de ce côté.
    */
   private remoteSub: { remove: () => void } | null = null;
+  private playbackStatusSub: { remove: () => void } | null = null;
   private remoteCommandListeners = new Set<(action: RemoteCommandAction) => void>();
 
   // --- Détection de rythme -----------------------------------------
@@ -210,9 +211,7 @@ class UniversalPlayerManager {
         console.warn('setActiveForLockScreen error:', e);
       }
     } else {
-      try {
-        this.player.clearLockScreenControls();
-      } catch (_) {}
+      /* clearLockScreenControls removed to avoid clearing during track change */
     }
   }
 
@@ -248,9 +247,7 @@ class UniversalPlayerManager {
       try {
         this.fadingPlayer.pause();
       } catch (_) {}
-      try {
-        this.fadingPlayer.clearLockScreenControls();
-      } catch (_) {}
+      /* clearLockScreenControls removed to avoid clearing new player */
       try {
         this.fadingPlayer.remove();
       } catch (_) {}
@@ -305,9 +302,7 @@ class UniversalPlayerManager {
           try {
             oldPlayer.pause();
           } catch (_) {}
-          try {
-            oldPlayer.clearLockScreenControls();
-          } catch (_) {}
+          /* clearLockScreenControls removed to avoid clearing new player */
           try {
             oldPlayer.remove();
           } catch (_) {}
@@ -537,6 +532,13 @@ class UniversalPlayerManager {
     }
   }
 
+  private unsubscribePlaybackStatus() {
+    if (this.playbackStatusSub) {
+      try { this.playbackStatusSub.remove(); } catch (_) {}
+      this.playbackStatusSub = null;
+    }
+  }
+
   private unsubscribeRemoteCommands() {
     if (this.remoteSub) {
       try {
@@ -552,8 +554,10 @@ class UniversalPlayerManager {
    * Garantit de façon étanche qu'aucun morceau précédent ne continue à jouer
    * en arrière-plan lorsqu'un nouveau morceau est chargé.
    */
+  
   async stopCurrentPlayback() {
     this.cleanupFadingPlayer();
+    this.unsubscribePlaybackStatus();
 
     // 1. Arrêter le timer JS de progression
     if (this.intervalTimer) {
@@ -591,9 +595,7 @@ class UniversalPlayerManager {
       try {
         this.player.pause();
       } catch (_) {}
-      try {
-        this.player.clearLockScreenControls();
-      } catch (_) {}
+      /* clearLockScreenControls removed to avoid clearing during track change */
       try {
         this.player.remove();
       } catch (_) {}
@@ -829,6 +831,7 @@ class UniversalPlayerManager {
 
       const xfadeDuration = isCrossfading ? this.audioEngineSettings.crossfadeDuration : 0;
 
+      this.unsubscribePlaybackStatus();
       if (isCrossfading && this.player) {
         // En mode fondu enchaîné : l'ancien lecteur est détaché et passe en fondu sortant en parallèle
         const oldPlayer = this.player;
@@ -882,6 +885,26 @@ class UniversalPlayerManager {
       // file que JS détient.
       if (Platform.OS !== 'web') {
         this.subscribeRemoteCommands(p);
+        try {
+          this.playbackStatusSub = (p as any).addListener('playbackStatusUpdate', (status: any) => {
+            if (!this.player || this.player !== p) return;
+            if (status?.playing !== undefined) {
+              beatStore.setPlaying(Boolean(status.playing));
+            }
+            if (status?.didJustFinish && !this.didFinishEmitted) {
+              this.didFinishEmitted = true;
+              if (this.onStatus) {
+                const dur = p.duration || status?.duration || 1;
+                this.onStatus({
+                  currentTime: dur,
+                  duration: dur,
+                  isPlaying: false,
+                  didFinish: true,
+                });
+              }
+            }
+          });
+        } catch (_) {}
       }
 
       // En arrière-plan, aucun flux d'échantillons : `startNativeBeatSampling`

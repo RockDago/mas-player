@@ -19,6 +19,7 @@ const expoAudioIosDir = path.resolve(__dirname, '../node_modules/expo-audio/ios'
 
 const controlsServicePath = path.join(expoAudioAndroidDir, 'service', 'AudioControlsService.kt');
 const sessionCallbackPath = path.join(expoAudioAndroidDir, 'service', 'AudioMediaSessionCallback.kt');
+const audioPlayerPath = path.join(expoAudioAndroidDir, 'AudioPlayer.kt');
 const iosMediaControllerPath = path.join(expoAudioIosDir, 'MediaController.swift');
 
 if (!fs.existsSync(controlsServicePath) || !fs.existsSync(sessionCallbackPath)) {
@@ -26,66 +27,82 @@ if (!fs.existsSync(controlsServicePath) || !fs.existsSync(sessionCallbackPath)) 
 }
 
 // ── 1. Patch AudioControlsService.kt ─────────────────────────────────────────
-if (fs.existsSync(controlsServicePath)) {
-  let controlsService = fs.readFileSync(controlsServicePath, 'utf8');
+const newControlsServiceContent = `package expo.modules.audio.service
 
-  // 1a. Constantes d'action et référence activeService dans companion object
-  if (!controlsService.includes('var activeService: AudioControlsService?')) {
-    controlsService = controlsService.replace(
-      /(\s*companion object \{)/,
-      `$1
-    @Volatile
-    var activeService: AudioControlsService? = null
-`
-    );
-  }
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import androidx.annotation.OptIn
+import androidx.core.app.NotificationCompat
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.MediaStyleNotificationHelper
+import androidx.media3.session.SessionCommand
+import expo.modules.audio.AudioLockScreenOptions
+import expo.modules.audio.AudioPlayer
+import expo.modules.audio.Metadata
+import expo.modules.audio.getPlaybackServiceErrorMessage
+import expo.modules.kotlin.AppContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
+import java.net.URL
 
-  if (!controlsService.includes('ACTION_NEXT')) {
-    controlsService = controlsService.replace(
-      /(\s*const val SEEK_INTERVAL_MS = 10000L)/,
-      `
-    const val ACTION_NEXT = "expo.modules.audio.action.NEXT"
-    const val ACTION_PREVIOUS = "expo.modules.audio.action.PREVIOUS"
-$1`
-    );
-  }
+@OptIn(UnstableApi::class)
+class AudioControlsService : MediaSessionService() {
+  private lateinit var audioManager: AudioManager
+  private val binder = AudioPlaybackServiceBinder(this)
+  private var mediaSession: MediaSession? = null
+  private var sessionMetadataPlayer: MetadataInjectingPlayer? = null
+  private var currentMetadata: Metadata? = null
+  private var currentPlayer: AudioPlayer? = null
+  private var currentOptions: AudioLockScreenOptions? = null
+  private val scope = CoroutineScope(Dispatchers.IO)
+  private var currentArtworkUrl: URL? = null
+  private var currentArtwork: Bitmap? = null
+  private var artworkLoadJob: Job? = null
+  private val notificationId: Int
+    get() = currentPlayer?.hashCode() ?: CHANNEL_ID.hashCode()
 
-  // 1b. Cycle de vie activeService (onCreate / onDestroy)
-  if (!controlsService.includes('activeService = this')) {
-    controlsService = controlsService.replace(
-      /(override fun onCreate\(\) \{[\s\S]*?super\.onCreate\(\))/,
-      `$1\n    activeService = this`
-    );
-  }
+  private var weakContext: WeakReference<AppContext>? = null
+  var appContext: AppContext?
+    get() = weakContext?.get()
+    set(value) {
+      weakContext = value?.let { WeakReference(it) }
+    }
 
-  if (!controlsService.includes('if (activeService == this)')) {
-    controlsService = controlsService.replace(
-      /(override fun onDestroy\(\) \{[\s\S]*?super\.onDestroy\(\))/,
-      `$1\n    if (activeService == this) {\n      activeService = null\n    }`
-    );
-  }
+  var playsInSilentMode: Boolean = true
+  var playbackListener: Player.Listener? = null
 
-  // 1c. Helper notifyRemoteCommand
-  if (!controlsService.includes('fun AudioPlayer.notifyRemoteCommand')) {
-    controlsService = controlsService.replace(
-      /(\n)([ \t]*)(private fun shouldPlayInSilentMode\(\): Boolean \{)/,
-      `$1$2fun AudioPlayer.notifyRemoteCommand(action: String) {
-$2  try {
-$2    emit("onRemoteCommand", mapOf("action" to action))
-$2  } catch (e: Exception) {
-$2    appContext?.jsLogger?.error(
-$2      getPlaybackServiceErrorMessage("Failed to forward remote command to JS"),
-$2      e
-$2    )
-$2  }
-$2}
-$1$2$3`
-    );
-  }
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    ensureForegroundNotification()
 
-  // 1d. Remplacement propre du bloc when (intent?.action) dans onStartCommand sans duplication
-  const whenActionRegex = /when \(intent\?\.action\) \{[\s\S]*?\n    \}/;
-  const newWhenAction = `when (intent?.action) {
+    val currentPlayerRef = currentPlayer?.ref
+    val context = appContext
+    if (currentPlayerRef == null || context == null) {
+      return START_STICKY
+    }
+
+    context.mainQueue.launch {
+      when (intent?.action) {
         ACTION_PLAY -> {
           if (shouldPlayInSilentMode()) {
             currentPlayerRef.play()
@@ -109,13 +126,67 @@ $1$2$3`
         ACTION_SEEK_BACKWARD -> currentPlayerRef.seekTo(currentPlayerRef.currentPosition - SEEK_INTERVAL_MS)
         ACTION_NEXT -> currentPlayer?.notifyRemoteCommand("next")
         ACTION_PREVIOUS -> currentPlayer?.notifyRemoteCommand("previous")
-      }`;
+      }
+    }
 
-  controlsService = controlsService.replace(whenActionRegex, newWhenAction);
+    postOrStartForegroundNotification(startInForeground = currentPlayerRef.isPlaying)
+    return START_STICKY
+  }
 
-  // 1e. Canal de notification avec visibilité écran verrouillé explicite
-  const channelRegex = /private fun createNotificationChannelIfNeeded\(\) \{[\s\S]*?\n  \}/;
-  const newChannel = `private fun createNotificationChannelIfNeeded() {
+  private fun ensureForegroundNotification() {
+    val notification = buildNotification() ?: buildPlaceholderNotification()
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        startForeground(
+          notificationId,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        )
+      } else {
+        startForeground(notificationId, notification)
+      }
+    } catch (e: Exception) {
+      appContext?.jsLogger?.error(
+        getPlaybackServiceErrorMessage("Failed to promote the expo-audio playback service to foreground"),
+        e
+      )
+    }
+  }
+
+  private fun buildPlaceholderNotification(): Notification =
+    NotificationCompat.Builder(this, CHANNEL_ID)
+      .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
+      .setContentTitle("‎")
+      .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+      .setPriority(NotificationCompat.PRIORITY_MAX)
+      .setSilent(true)
+      .setShowWhen(false)
+      .build()
+
+  override fun onCreate() {
+    super.onCreate()
+    activeService = this
+    audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+    createNotificationChannelIfNeeded()
+  }
+
+  fun AudioPlayer.notifyRemoteCommand(action: String) {
+    try {
+      emit("onRemoteCommand", mapOf("action" to action))
+    } catch (e: Exception) {
+      appContext?.jsLogger?.error(
+        getPlaybackServiceErrorMessage("Failed to forward remote command to JS"),
+        e
+      )
+    }
+  }
+
+  private fun shouldPlayInSilentMode(): Boolean {
+    return playsInSilentMode || audioManager.ringerMode == AudioManager.RINGER_MODE_NORMAL
+  }
+
+  private fun createNotificationChannelIfNeeded() {
     val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val existingChannel = notificationManager.getNotificationChannel(CHANNEL_ID)
@@ -134,12 +205,29 @@ $1$2$3`
         existingChannel.lockscreenVisibility = Notification.VISIBILITY_PUBLIC
       }
     }
-  }`;
-  controlsService = controlsService.replace(channelRegex, newChannel);
+  }
 
-  // 1f. Notification de verrouillage avec boutons Précédent / Play-Pause / Suivant et visibilité publique
-  const buildNotificationRegex = /private fun buildNotification\(\): Notification\? \{[\s\S]*?return builder\.build\(\)\n  \}/;
-  const newBuildNotification = `private fun buildNotification(): Notification? {
+  private fun buildContentIntent(): PendingIntent? {
+    val appIntent = packageManager.getLaunchIntentForPackage(packageName) ?: return null
+    return PendingIntent.getActivity(
+      this,
+      0,
+      appIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+  }
+
+  private fun buildActionPendingIntent(action: String): PendingIntent {
+    val intent = Intent(this, AudioControlsService::class.java).setAction(action)
+    return PendingIntent.getService(
+      this,
+      action.hashCode(),
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+  }
+
+  private fun buildNotification(): Notification? {
     val session = mediaSession ?: return null
 
     val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -159,7 +247,6 @@ $1$2$3`
     val compactViewIndices = mutableListOf<Int>()
     var currentIndex = 0
 
-    // Bouton 1 : Précédent (toujours présent à gauche)
     builder.addAction(
       NotificationCompat.Action(
         androidx.media3.session.R.drawable.media3_icon_skip_previous,
@@ -170,7 +257,6 @@ $1$2$3`
     compactViewIndices.add(currentIndex)
     currentIndex++
 
-    // Bouton 2 : Lecture / Pause (toujours présent au centre)
     builder.addAction(
       NotificationCompat.Action(
         if (session.player.isPlaying) {
@@ -185,7 +271,6 @@ $1$2$3`
     compactViewIndices.add(currentIndex)
     currentIndex++
 
-    // Bouton 3 : Suivant (toujours présent à droite)
     builder.addAction(
       NotificationCompat.Action(
         androidx.media3.session.R.drawable.media3_icon_skip_next,
@@ -196,31 +281,13 @@ $1$2$3`
     compactViewIndices.add(currentIndex)
     currentIndex++
 
-    // Assure l'affichage des 3 boutons même en vue compacte / écran verrouillé
     style.setShowActionsInCompactView(*compactViewIndices.toIntArray())
 
     builder.setStyle(style)
     return builder.build()
-  }`;
-  controlsService = controlsService.replace(buildNotificationRegex, newBuildNotification);
+  }
 
-  // 1g. Placeholder notification avec visibilité publique
-  const placeholderRegex = /private fun buildPlaceholderNotification\(\): Notification =[\s\S]*?\.build\(\)/;
-  const newPlaceholder = `private fun buildPlaceholderNotification(): Notification =
-    NotificationCompat.Builder(this, CHANNEL_ID)
-      .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
-      .setContentTitle("‎")
-      .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-      .setPriority(NotificationCompat.PRIORITY_MAX)
-      .setSilent(true)
-      .setShowWhen(false)
-      .build()`;
-  controlsService = controlsService.replace(placeholderRegex, newPlaceholder);
-
-  // 1h. Remplacement de updateSessionCustomLayout pour synchroniser MediaSession
-  const updateLayoutRegex = /private fun updateSessionCustomLayout\(isPlaying: Boolean\) \{[\s\S]*?session\.setMediaButtonPreferences\(mediaButtons\)\n  \}/;
-  const newUpdateLayout = `private fun updateSessionCustomLayout(isPlaying: Boolean) {
+  private fun updateSessionCustomLayout(isPlaying: Boolean) {
     val session = mediaSession ?: return
     val mediaButtons = mutableListOf<CommandButton>()
 
@@ -253,29 +320,323 @@ $1$2$3`
 
     session.setCustomLayout(mediaButtons)
     session.setMediaButtonPreferences(mediaButtons)
-  }`;
-  controlsService = controlsService.replace(updateLayoutRegex, newUpdateLayout);
-
-  // 1i. Prévention de la coupure brutale du service d'arrière-plan
-  if (controlsService.includes('stopForeground(STOP_FOREGROUND_REMOVE)\n      return super.onStartCommand(intent, flags, startId)')) {
-    controlsService = controlsService.replace(
-      'stopForeground(STOP_FOREGROUND_REMOVE)\n      return super.onStartCommand(intent, flags, startId)',
-      'return super.onStartCommand(intent, flags, startId)'
-    );
   }
 
-  if (controlsService.includes('currentPlayer?.assignBasicMediaSession()\n    stopForeground(STOP_FOREGROUND_REMOVE)')) {
-    controlsService = controlsService.replace(
-      'currentPlayer?.assignBasicMediaSession()\n    stopForeground(STOP_FOREGROUND_REMOVE)',
-      `currentPlayer?.assignBasicMediaSession()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-      stopForeground(STOP_FOREGROUND_DETACH)
-    }`
-    );
+  private fun postOrStartForegroundNotification(startInForeground: Boolean) {
+    if (startInForeground) {
+      postOrStartForegroundNotificationNow(startInForeground = true)
+      return
+    }
+    appContext?.let {
+      it.mainQueue.launch {
+        postOrStartForegroundNotificationNow(startInForeground = false)
+      }
+    } ?: postOrStartForegroundNotificationNow(startInForeground = false)
   }
 
-  fs.writeFileSync(controlsServicePath, controlsService, 'utf8');
+  private fun postOrStartForegroundNotificationNow(startInForeground: Boolean) {
+    val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+    val notification = buildNotification() ?: buildPlaceholderNotification()
+    val isPlaying = mediaSession?.player?.isPlaying == true
+    val shouldStartForeground = startInForeground || isPlaying
+
+    if (shouldStartForeground) {
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          startForeground(
+            notificationId,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+          )
+        } else {
+          startForeground(notificationId, notification)
+        }
+      } catch (e: Exception) {
+        appContext?.jsLogger?.error(
+          getPlaybackServiceErrorMessage("Failed to start the expo-audio foreground service for lock screen controls"),
+          e
+        )
+      }
+    } else {
+      notificationManager.notify(notificationId, notification)
+    }
+  }
+
+  override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+    postOrStartForegroundNotification(startInForegroundRequired || session.player.isPlaying)
+  }
+
+  private fun resolveSessionPlayer(player: AudioPlayer, options: AudioLockScreenOptions?): Player {
+    val isLive = options?.isLiveStream ?: player.isLive
+    if (!isLive) {
+      return player.ref
+    }
+
+    return object : ForwardingPlayer(player.ref) {
+      override fun getAvailableCommands(): Player.Commands {
+        return super.getAvailableCommands().buildUpon()
+          .remove(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+          .build()
+      }
+    }
+  }
+
+  private fun setActivePlayerInternal(
+    player: AudioPlayer?,
+    metadata: Metadata? = null,
+    options: AudioLockScreenOptions? = null
+  ) {
+    appContext?.mainQueue?.launch {
+      val playbackListener = playbackListener ?: return@launch
+      currentPlayer?.ref?.removeListener(playbackListener)
+    }
+
+    playbackListener = null
+    currentPlayer?.isActiveForLockScreen = false
+    hideNotification()
+
+    currentPlayer = player
+    currentMetadata = metadata
+    currentOptions = options
+
+    metadata?.artworkUrl?.let {
+      loadArtworkFromUrl(it) { bitmap ->
+        currentArtwork = bitmap
+        postOrStartForegroundNotification(startInForeground = false)
+      }
+    }
+    player?.isActiveForLockScreen = true
+
+    if (player != null) {
+      mediaSession?.release()
+      sessionMetadataPlayer = null
+
+      appContext?.mainQueue?.launch {
+        val context = appContext?.reactContext ?: return@launch
+        val sessionPlayer = MetadataInjectingPlayer(resolveSessionPlayer(player, options)).apply {
+          updateMetadata(metadata)
+        }
+        val session = MediaSession.Builder(context, sessionPlayer)
+          .setCallback(AudioMediaSessionCallback())
+          .build()
+
+        player.mediaSession.release()
+        player.mediaSession = session
+
+        addSession(session)
+        mediaSession = session
+        sessionMetadataPlayer = sessionPlayer
+
+        updateSessionCustomLayout(player.ref.isPlaying)
+
+        postOrStartForegroundNotification(startInForeground = true)
+
+        addPlayerListener(player)
+
+        postOrStartForegroundNotification(startInForeground = false)
+      }
+    } else {
+      clearSessionInternal()
+    }
+  }
+
+  private fun updateMetadataInternal(player: AudioPlayer, metadata: Metadata?) {
+    if (player != currentPlayer || metadata == currentMetadata) {
+      return
+    }
+    currentMetadata = metadata
+    sessionMetadataPlayer?.updateMetadata(metadata)
+    currentMetadata?.artworkUrl?.let {
+      loadArtworkFromUrl(it) { bitmap ->
+        currentArtwork = bitmap
+        postOrStartForegroundNotification(startInForeground = false)
+      }
+    } ?: postOrStartForegroundNotification(startInForeground = false)
+  }
+
+  private fun clearSessionInternal() {
+    currentPlayer?.isActiveForLockScreen = false
+    removePlayerListener()
+    currentPlayer = null
+    currentMetadata = null
+    mediaSession?.release()
+    mediaSession = null
+    sessionMetadataPlayer = null
+    currentPlayer?.assignBasicMediaSession()
+  }
+
+  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
+    return mediaSession
+  }
+
+  override fun onBind(intent: Intent?): IBinder {
+    super.onBind(intent)
+    return binder
+  }
+
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    val isPlaying = mediaSession?.player?.isPlaying == true
+    if (!isPlaying) {
+      stopSelf()
+    }
+  }
+
+  fun setPlayerMetadata(player: AudioPlayer, metadata: Metadata?) {
+    updateMetadataInternal(player, metadata)
+  }
+
+  fun setPlayerOptions(
+    player: AudioPlayer,
+    metadata: Metadata?,
+    options: AudioLockScreenOptions?
+  ) {
+    if (player == currentPlayer) {
+      currentMetadata = metadata
+      currentOptions = options
+
+      mediaSession?.release()
+      sessionMetadataPlayer = null
+      appContext?.mainQueue?.launch {
+        val context = appContext?.reactContext ?: return@launch
+        val sessionPlayer = MetadataInjectingPlayer(resolveSessionPlayer(player, options)).apply {
+          updateMetadata(metadata)
+        }
+        val session = MediaSession.Builder(context, sessionPlayer)
+          .setCallback(AudioMediaSessionCallback())
+          .build()
+
+        player.mediaSession.release()
+        player.mediaSession = session
+
+        addSession(session)
+        mediaSession = session
+        sessionMetadataPlayer = sessionPlayer
+
+        updateSessionCustomLayout(player.ref.isPlaying)
+        postOrStartForegroundNotification(startInForeground = false)
+      }
+
+      metadata?.artworkUrl?.let {
+        loadArtworkFromUrl(it) { bitmap ->
+          currentArtwork = bitmap
+          postOrStartForegroundNotification(startInForeground = false)
+        }
+      }
+    } else {
+      setActivePlayerInternal(player, metadata, options)
+    }
+  }
+
+  fun unregisterPlayer() {
+    clearSessionInternal()
+  }
+
+  private fun loadArtworkFromUrl(url: URL, callback: (Bitmap?) -> Unit) {
+    if (url != currentArtworkUrl) {
+      currentArtworkUrl = url
+      artworkLoadJob?.cancel()
+
+      artworkLoadJob = scope.launch {
+        try {
+          val inputStream = url.openConnection().getInputStream()
+          val bitmap = BitmapFactory.decodeStream(inputStream)
+
+          if (isActive) {
+            callback(bitmap)
+          }
+        } catch (e: Exception) {
+          if (isActive) {
+            callback(null)
+          }
+        }
+      }
+    }
+  }
+
+  private fun hideNotification() {
+    val notificationManager: NotificationManager =
+      getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    notificationManager.cancel(notificationId)
+  }
+
+  override fun onDestroy() {
+    super.onDestroy()
+    if (activeService == this) {
+      activeService = null
+    }
+
+    artworkLoadJob?.cancel()
+    artworkLoadJob = null
+    scope.cancel()
+    mediaSession?.release()
+    mediaSession = null
+    sessionMetadataPlayer = null
+    currentPlayer = null
+    currentMetadata = null
+    currentOptions = null
+    currentArtwork = null
+    currentArtworkUrl = null
+    removePlayerListener()
+  }
+
+  private fun addPlayerListener(player: AudioPlayer) {
+    val listener = object : Player.Listener {
+      override fun onIsPlayingChanged(isPlaying: Boolean) {
+        updateSessionCustomLayout(isPlaying)
+        postOrStartForegroundNotification(startInForeground = isPlaying)
+      }
+
+      override fun onPlaybackStateChanged(playbackState: Int) {
+        postOrStartForegroundNotification(startInForeground = player.ref.isPlaying)
+      }
+    }
+    playbackListener = listener
+    player.ref.addListener(listener)
+  }
+
+  private fun removePlayerListener() {
+    appContext?.mainQueue?.launch {
+      val listener = playbackListener ?: return@launch
+      currentPlayer?.ref?.removeListener(listener)
+      playbackListener = null
+    }
+  }
+
+  companion object {
+    @Volatile
+    var activeService: AudioControlsService? = null
+
+    private const val CHANNEL_ID = "expo_audio_channel"
+    private const val ACTION_PLAY = "expo.modules.audio.action.PLAY"
+    private const val ACTION_PAUSE = "expo.modules.audio.action.PAUSE"
+    private const val ACTION_TOGGLE = "expo.modules.audio.action.TOGGLE"
+
+    const val ACTION_SEEK_FORWARD = "expo.modules.audio.action.SEEK_FORWARD"
+    const val ACTION_SEEK_BACKWARD = "expo.modules.audio.action.SEEK_BACKWARD"
+    const val ACTION_NEXT = "expo.modules.audio.action.NEXT"
+    const val ACTION_PREVIOUS = "expo.modules.audio.action.PREVIOUS"
+
+    const val SEEK_INTERVAL_MS = 10000L
+  }
+}
+`;
+
+if (fs.existsSync(controlsServicePath)) {
+  fs.writeFileSync(controlsServicePath, newControlsServiceContent, 'utf8');
   console.log('[patch-expo-audio-android] AudioControlsService.kt updated successfully.');
+}
+
+// ── 1bis. Patch AudioPlayer.kt (Wake Mode) ──────────────────────────────────
+if (fs.existsSync(audioPlayerPath)) {
+  let playerContent = fs.readFileSync(audioPlayerPath, 'utf8');
+  if (!playerContent.includes('setWakeMode(C.WAKE_MODE_LOCAL)')) {
+    playerContent = playerContent.replace(
+      /(\.setAudioAttributes\([^\)]+\))/,
+      `$1\n    .setWakeMode(C.WAKE_MODE_LOCAL)`
+    );
+    fs.writeFileSync(audioPlayerPath, playerContent, 'utf8');
+    console.log('[patch-expo-audio-android] AudioPlayer.kt wake mode configured successfully.');
+  }
 }
 
 // ── 2. Patch AudioMediaSessionCallback.kt ─────────────────────────────────────
@@ -481,8 +842,92 @@ if (fs.existsSync(iosMediaControllerPath)) {
     );
   }
 
+  // 3d. Ajout de clearActivePlayer pour éviter qu'un ancien lecteur ne vide NowPlaying
+  if (!mediaController.includes('clearActivePlayer(for player: AudioPlayer)')) {
+    mediaController = mediaController.replace(
+      /(func setActivePlayer\(_ player: AudioPlayer\?, options: LockScreenOptions\? = nil\) \{[\s\S]*?\n  \})/,
+      `$1\n\n  func clearActivePlayer(for player: AudioPlayer) {\n    performOnMain {\n      if self.activePlayer?.id == player.id {\n        self.setActivePlayerOnMain(nil)\n      }\n    }\n  }`
+    );
+  }
+
   fs.writeFileSync(iosMediaControllerPath, mediaController, 'utf8');
   console.log('[patch-expo-audio-android] iOS MediaController.swift updated successfully.');
+}
+
+// ── 4. Patch iOS AudioPlayer.swift (Background audio & NowPlaying CPU fix) ─────
+const iosAudioPlayerPath = path.join(expoAudioIosDir, 'AudioPlayer.swift');
+if (fs.existsSync(iosAudioPlayerPath)) {
+  let audioPlayer = fs.readFileSync(iosAudioPlayerPath, 'utf8');
+
+  // 4a. Remplacer setActivePlayer(nil) par clearActivePlayer(for: self)
+  audioPlayer = audioPlayer.replace(
+    /MediaController\.shared\.setActivePlayer\(nil\)/g,
+    'MediaController.shared.clearActivePlayer(for: self)'
+  );
+
+  // 4b. Supprimer l'inondation XPC de NowPlaying à chaque tick du timeObserver (tous les 150ms)
+  audioPlayer = audioPlayer.replace(
+    /(\n\s*self\.emit\(event: AudioConstants\.playbackStatus, payload: arguments\)\n\n\s*)if isActiveForLockScreen \{\s*MediaController\.shared\.updateNowPlayingInfo\(for: self\)\s*\}/,
+    '$1// NowPlaying update on periodic tick removed to prevent iOS background watchdog kill'
+  );
+
+  // 4c. Mettre à jour NowPlaying lors du pause()
+  if (!audioPlayer.includes('func pause() {\n    ref.pause()\n    if isActiveForLockScreen')) {
+    audioPlayer = audioPlayer.replace(
+      /func pause\(\) \{\s*ref\.pause\(\)\s*\}/,
+      `func pause() {\n    ref.pause()\n    if isActiveForLockScreen {\n      MediaController.shared.updateNowPlayingInfo(for: self)\n    }\n  }`
+    );
+  }
+
+  // 4d. Mettre à jour NowPlaying lors de seekTo()
+  if (!audioPlayer.includes('MediaController.shared.updateNowPlayingInfo(for: self)\n        }\n        continuation.resume()')) {
+    audioPlayer = audioPlayer.replace(
+      /("currentTime": self\.currentTime\s*\]\)\s*\n)(\s*\}\s*\n\s*continuation\.resume\(\))/,
+      `$1          if self.isActiveForLockScreen {\n            MediaController.shared.updateNowPlayingInfo(for: self)\n          }\n$2`
+    );
+  }
+
+  // 4e. Mettre à jour NowPlaying quand le statut devient readyToPlay
+  if (!audioPlayer.includes('"isLoaded": true\n          ])\n          if self.isActiveForLockScreen')) {
+    audioPlayer = audioPlayer.replace(
+      /("isLoaded": true\s*\]\)\s*\n)(\s*if self\.isLooping \{)/,
+      `$1          if self.isActiveForLockScreen {\n            MediaController.shared.updateNowPlayingInfo(for: self)\n          }\n$2`
+    );
+  }
+
+  fs.writeFileSync(iosAudioPlayerPath, audioPlayer, 'utf8');
+  console.log('[patch-expo-audio-android] iOS AudioPlayer.swift updated successfully.');
+}
+
+// ── 5. Patch iOS AudioModule.swift (Audio Session & LockScreen cleanup) ─────────
+const iosAudioModulePath = path.join(expoAudioIosDir, 'AudioModule.swift');
+if (fs.existsSync(iosAudioModulePath)) {
+  let audioModule = fs.readFileSync(iosAudioModulePath, 'utf8');
+
+  // 5a. clearLockScreenControls doit cibler le lecteur spécifique
+  audioModule = audioModule.replace(
+    /MediaController\.shared\.setActivePlayer\(nil\)/g,
+    'MediaController.shared.clearActivePlayer(for: player)'
+  );
+
+  // 5b. Activer AVAudioSession lorsque playsInSilentMode est actif
+  if (!audioModule.includes('if mode.playsInSilentMode {\n      try? session.setActive(true)\n    }')) {
+    audioModule = audioModule.replace(
+      /(try session\.setCategory\(category, options: sessionOptions\)\s*\n\s*\})/,
+      `$1\n    if mode.playsInSilentMode {\n      try? session.setActive(true)\n    }`
+    );
+  }
+
+  // 5c. Empêcher deactivateSession() si shouldPlayInBackground est actif
+  if (!audioModule.includes('guard !shouldPlayInBackground else { return }')) {
+    audioModule = audioModule.replace(
+      /private func deactivateSession\(\) \{\s*Task \{/,
+      `private func deactivateSession() {\n    guard !shouldPlayInBackground else { return }\n    Task {`
+    );
+  }
+
+  fs.writeFileSync(iosAudioModulePath, audioModule, 'utf8');
+  console.log('[patch-expo-audio-android] iOS AudioModule.swift updated successfully.');
 }
 
 require('./patch-expo-audio-equalizer.cjs');
