@@ -9,6 +9,7 @@ import {
   Platform,
   useWindowDimensions,
   TouchableOpacity,
+  AppState,
 } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { Track } from '../types/audio';
@@ -31,24 +32,18 @@ export const VinylVisualizer: React.FC<VinylVisualizerProps> = ({
 }) => {
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
 
-  // Calcul dynamique du diamètre selon la hauteur disponible
-  const containerHeight = propHeight && propHeight > 0
-    ? propHeight
-    : Math.min(270, Math.max(170, Math.round(windowHeight * 0.28)));
-  
-  const discSize = Math.min(containerHeight - 16, Math.min(windowWidth - 48, 250));
-  const centerLabelSize = Math.round(discSize * 0.46);
-  const centerHoleSize = Math.round(discSize * 0.08);
+  // Dimensions adaptatives optimisées pour garder le vinyle élégant sans pousser les contrôles
+  const containerHeight = propHeight || Math.min(windowHeight * 0.38, 300);
+  const discSize = Math.min(windowWidth - 48, containerHeight - 16, 280);
+  const centerLabelSize = discSize * 0.44; // Diamètre du macaron central (standard 33 tours)
+  const centerHoleSize = discSize * 0.048; // Trou central standard du vinyle
 
-  // Rotation continue 33 1/3 RPM
   const rotationAnim = useRef(new Animated.Value(0)).current;
+  const beatScaleAnim = useRef(new Animated.Value(1.0)).current;
   const rotationLoop = useRef<Animated.CompositeAnimation | null>(null);
   const currentAngle = useRef(0);
 
-  // Pulsation réactive au beat (léger bounce dynamique sur les basses)
-  const beatScaleAnim = useRef(new Animated.Value(1)).current;
-
-  // Suivi de l'angle courant pour reprise fluide
+  // Mémorise la rotation courante pour reprendre là où elle s'est arrêtée
   useEffect(() => {
     const id = rotationAnim.addListener(({ value }) => {
       currentAngle.current = value;
@@ -56,45 +51,78 @@ export const VinylVisualizer: React.FC<VinylVisualizerProps> = ({
     return () => rotationAnim.removeListener(id);
   }, [rotationAnim]);
 
+  // Boucle de rotation du vinyle (active uniquement au premier plan)
   useEffect(() => {
-    if (isPlaying && hasTrack) {
-      // Démarre ou poursuit la rotation
-      const startSpinning = () => {
-        rotationLoop.current = Animated.loop(
-          Animated.timing(rotationAnim, {
-            toValue: currentAngle.current + 1,
-            duration: 3600, // ~1 tour toutes les 3.6 secondes (vitesse 33 RPM fidèle)
-            easing: Easing.linear,
-            useNativeDriver: Platform.OS !== 'web',
-          })
-        );
-        rotationLoop.current.start();
-      };
-
-      startSpinning();
-    } else {
-      // Pause : décélération douce
-      if (rotationLoop.current) {
-        rotationLoop.current.stop();
-        rotationLoop.current = null;
-      }
-    }
-
-    return () => {
+    const stopSpinning = () => {
       if (rotationLoop.current) {
         rotationLoop.current.stop();
         rotationLoop.current = null;
       }
     };
-  }, [isPlaying, hasTrack]);
 
-  // Boucle de pulsation au rythme des basses
+    const startSpinning = () => {
+      if (!isPlaying || !hasTrack) return;
+      if (Platform.OS !== 'web' && AppState.currentState !== 'active') return;
+      if (rotationLoop.current) return;
+
+      rotationLoop.current = Animated.loop(
+        Animated.timing(rotationAnim, {
+          toValue: currentAngle.current + 1,
+          duration: 3600, // ~1 tour toutes les 3.6 secondes (vitesse 33 RPM fidèle)
+          easing: Easing.linear,
+          useNativeDriver: Platform.OS !== 'web',
+        })
+      );
+      rotationLoop.current.start();
+    };
+
+    if (isPlaying && hasTrack) {
+      startSpinning();
+    } else {
+      stopSpinning();
+    }
+
+    const appStateSub = Platform.OS !== 'web'
+      ? AppState.addEventListener('change', (state) => {
+          if (state === 'active') {
+            startSpinning();
+          } else {
+            stopSpinning();
+          }
+        })
+      : null;
+
+    return () => {
+      stopSpinning();
+      appStateSub?.remove();
+    };
+  }, [isPlaying, hasTrack, rotationAnim]);
+
+  // Boucle de pulsation au rythme des basses (active uniquement au premier plan)
   useEffect(() => {
     let animId: number | null = null;
     let cancelled = false;
 
+    const stopPulse = () => {
+      if (animId !== null) {
+        cancelAnimationFrame(animId);
+        animId = null;
+      }
+    };
+
+    const startPulse = () => {
+      if (cancelled || animId !== null) return;
+      if (Platform.OS !== 'web' && AppState.currentState !== 'active') return;
+      animId = requestAnimationFrame(tick);
+    };
+
     const tick = () => {
       if (cancelled) return;
+      if (Platform.OS !== 'web' && AppState.currentState !== 'active') {
+        animId = null;
+        return;
+      }
+
       if (isPlaying && hasTrack) {
         const { pulse } = beatStore.read();
         const targetScale = 1.0 + Math.min(0.045, pulse * 0.04);
@@ -114,13 +142,24 @@ export const VinylVisualizer: React.FC<VinylVisualizerProps> = ({
       animId = requestAnimationFrame(tick);
     };
 
-    animId = requestAnimationFrame(tick);
+    startPulse();
+
+    const appStateSub = Platform.OS !== 'web'
+      ? AppState.addEventListener('change', (state) => {
+          if (state === 'active') {
+            startPulse();
+          } else {
+            stopPulse();
+          }
+        })
+      : null;
 
     return () => {
       cancelled = true;
-      if (animId !== null) cancelAnimationFrame(animId);
+      stopPulse();
+      appStateSub?.remove();
     };
-  }, [isPlaying, hasTrack]);
+  }, [isPlaying, hasTrack, beatScaleAnim]);
 
   const rotateInterpolate = rotationAnim.interpolate({
     inputRange: [0, 1],

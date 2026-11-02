@@ -930,37 +930,7 @@ class UniversalPlayerManager {
 
       this.didFinishEmitted = false;
 
-      this.intervalTimer = setInterval(() => {
-        if (!this.player) return;
-        const cur = this.player.currentTime || 0;
-        const dur = this.player.duration || 0;
-        const isPlaying = this.player.playing;
-
-        // Détection anticipée du changement de piste pour le fondu enchaîné (Crossfade)
-        const xfadeDur = this.audioEngineSettings.crossfade
-          ? this.audioEngineSettings.crossfadeDuration
-          : 0;
-        const threshold = (xfadeDur > 0 && dur > xfadeDur * 2) ? xfadeDur : 0.25;
-
-        let didFinish = false;
-        if (isPlaying && dur > 0 && cur >= dur - threshold) {
-          if (!this.didFinishEmitted) {
-            this.didFinishEmitted = true;
-            didFinish = true;
-          }
-        }
-
-        beatStore.setPlaying(isPlaying);
-
-        if (this.onStatus) {
-          this.onStatus({
-            currentTime: cur,
-            duration: dur > 0 ? dur : 1,
-            isPlaying,
-            didFinish,
-          });
-        }
-      }, 250);
+      this.startProgressPolling();
     } catch (error) {
       console.warn('Erreur chargement audio natif:', (error as any)?.stack || error);
     }
@@ -971,6 +941,53 @@ class UniversalPlayerManager {
    * à 250 ms : c'est la seule source de temps réel côté navigateur, et elle est
    * synchronisée avec le rendu, donc sans tearing visible sur la barre de seek.
    */
+  /**
+   * Lance ou ajuste l'intervalle du timer de progression natif.
+   * En avant-plan : 250 ms (fluidité UI réactive).
+   * En arrière-plan : 1000 ms pour minimiser l'utilisation CPU et éliminer
+   * le risque de coupure par le Watchdog iOS/Android.
+   */
+  private startProgressPolling(customIntervalMs?: number) {
+    if (this.intervalTimer) {
+      clearInterval(this.intervalTimer);
+      this.intervalTimer = null;
+    }
+    if (Platform.OS === 'web') return;
+
+    const intervalMs = customIntervalMs ?? (this.isBackgrounded ? 1000 : 250);
+    this.intervalTimer = setInterval(() => {
+      if (!this.player) return;
+      const cur = this.player.currentTime || 0;
+      const dur = this.player.duration || 0;
+      const isPlaying = this.player.playing;
+
+      // Détection anticipée du changement de piste pour le fondu enchaîné (Crossfade)
+      const xfadeDur = this.audioEngineSettings.crossfade
+        ? this.audioEngineSettings.crossfadeDuration
+        : 0;
+      const threshold = (xfadeDur > 0 && dur > xfadeDur * 2) ? xfadeDur : 0.25;
+
+      let didFinish = false;
+      if (isPlaying && dur > 0 && cur >= dur - threshold) {
+        if (!this.didFinishEmitted) {
+          this.didFinishEmitted = true;
+          didFinish = true;
+        }
+      }
+
+      beatStore.setPlaying(isPlaying);
+
+      if (this.onStatus) {
+        this.onStatus({
+          currentTime: cur,
+          duration: dur > 0 ? dur : 1,
+          isPlaying,
+          didFinish,
+        });
+      }
+    }, intervalMs);
+  }
+
   private startWebProgressLoop() {
     if (Platform.OS !== 'web') return;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
@@ -1226,11 +1243,13 @@ class UniversalPlayerManager {
     if (this.isBackgrounded === !active) return;
     this.isBackgrounded = !active;
     if (active) {
+      this.startProgressPolling(250);
       if (this.player && !this.sampleSubscription) {
         this.startNativeBeatSampling(this.player);
         this.startBeatWatchdog();
       }
     } else {
+      this.startProgressPolling(1000);
       this.stopNativeBeatSampling();
       this.stopBeatWatchdog();
     }

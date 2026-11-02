@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { View, StyleSheet, Dimensions } from 'react-native';
+import { View, StyleSheet, Dimensions, AppState, Platform } from 'react-native';
 
 interface SpectrumProps {
   isPlaying: boolean;
@@ -20,9 +20,35 @@ export const SpectrumVisualizer: React.FC<SpectrumProps> = ({
   const animationFrame = useRef<number | null>(null);
 
   useEffect(() => {
+    let animId: number | null = null;
+    let cancelled = false;
     let phase = 0;
 
+    const stopLoop = () => {
+      if (animId !== null) {
+        cancelAnimationFrame(animId);
+        animId = null;
+        animationFrame.current = null;
+      }
+    };
+
+    const startLoop = () => {
+      if (cancelled || animId !== null) return;
+      if (Platform.OS !== 'web' && AppState.currentState !== 'active') return;
+      animId = requestAnimationFrame(updateSpectrum);
+      animationFrame.current = animId;
+    };
+
     const updateSpectrum = () => {
+      if (cancelled) return;
+      // Arrêt immédiat de la boucle d'animation lorsque l'app est en arrière-plan
+      // afin d'éviter le CPU runaway et le watchdog kill d'iOS/Android.
+      if (Platform.OS !== 'web' && AppState.currentState !== 'active') {
+        animId = null;
+        animationFrame.current = null;
+        return;
+      }
+
       phase += 0.12;
 
       setHeights(() => {
@@ -57,15 +83,26 @@ export const SpectrumVisualizer: React.FC<SpectrumProps> = ({
         });
       });
 
-      animationFrame.current = requestAnimationFrame(updateSpectrum);
+      animId = requestAnimationFrame(updateSpectrum);
+      animationFrame.current = animId;
     };
 
-    animationFrame.current = requestAnimationFrame(updateSpectrum);
+    startLoop();
+
+    const appStateSub = Platform.OS !== 'web'
+      ? AppState.addEventListener('change', (state) => {
+          if (state === 'active') {
+            startLoop();
+          } else {
+            stopLoop();
+          }
+        })
+      : null;
 
     return () => {
-      if (animationFrame.current !== null) {
-        cancelAnimationFrame(animationFrame.current);
-      }
+      cancelled = true;
+      stopLoop();
+      appStateSub?.remove();
     };
   }, [isPlaying, bassGain, trebleGain, barCount]);
 

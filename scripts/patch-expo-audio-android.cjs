@@ -35,6 +35,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import android.media.AudioManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -79,8 +80,8 @@ class AudioControlsService : MediaSessionService() {
   private var currentArtworkUrl: URL? = null
   private var currentArtwork: Bitmap? = null
   private var artworkLoadJob: Job? = null
-  private val notificationId: Int
-    get() = currentPlayer?.hashCode() ?: CHANNEL_ID.hashCode()
+  private var wakeLock: PowerManager.WakeLock? = null
+  private val notificationId: Int = NOTIFICATION_ID
 
   private var weakContext: WeakReference<AppContext>? = null
   var appContext: AppContext?
@@ -168,6 +169,10 @@ class AudioControlsService : MediaSessionService() {
     super.onCreate()
     activeService = this
     audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
+    val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+    wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MASPlayer:AudioPlaybackWakeLock")?.apply {
+      setReferenceCounted(false)
+    }
     createNotificationChannelIfNeeded()
   }
 
@@ -334,11 +339,28 @@ class AudioControlsService : MediaSessionService() {
     } ?: postOrStartForegroundNotificationNow(startInForeground = false)
   }
 
+  private fun updateWakeLock(isPlaying: Boolean) {
+    try {
+      if (isPlaying) {
+        if (wakeLock?.isHeld != true) {
+          wakeLock?.acquire(24 * 60 * 60 * 1000L)
+        }
+      } else {
+        if (wakeLock?.isHeld == true) {
+          wakeLock?.release()
+        }
+      }
+    } catch (_: Exception) {}
+  }
+
   private fun postOrStartForegroundNotificationNow(startInForeground: Boolean) {
     val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
     val notification = buildNotification() ?: buildPlaceholderNotification()
     val isPlaying = mediaSession?.player?.isPlaying == true
-    val shouldStartForeground = startInForeground || isPlaying
+    val hasPlayer = currentPlayer != null
+    val shouldStartForeground = startInForeground || isPlaying || hasPlayer
+
+    updateWakeLock(isPlaying)
 
     if (shouldStartForeground) {
       try {
@@ -356,6 +378,9 @@ class AudioControlsService : MediaSessionService() {
           getPlaybackServiceErrorMessage("Failed to start the expo-audio foreground service for lock screen controls"),
           e
         )
+        try {
+          notificationManager.notify(notificationId, notification)
+        } catch (_: Exception) {}
       }
     } else {
       notificationManager.notify(notificationId, notification)
@@ -393,7 +418,7 @@ class AudioControlsService : MediaSessionService() {
 
     playbackListener = null
     currentPlayer?.isActiveForLockScreen = false
-    hideNotification()
+    // Do not hide notification here to keep foreground service alive
 
     currentPlayer = player
     currentMetadata = metadata
@@ -564,6 +589,10 @@ class AudioControlsService : MediaSessionService() {
     if (activeService == this) {
       activeService = null
     }
+    if (wakeLock?.isHeld == true) {
+      try { wakeLock?.release() } catch (_: Exception) {}
+    }
+    wakeLock = null
 
     artworkLoadJob?.cancel()
     artworkLoadJob = null
@@ -606,6 +635,7 @@ class AudioControlsService : MediaSessionService() {
     @Volatile
     var activeService: AudioControlsService? = null
 
+    const val NOTIFICATION_ID = 4040
     private const val CHANNEL_ID = "expo_audio_channel"
     private const val ACTION_PLAY = "expo.modules.audio.action.PLAY"
     private const val ACTION_PAUSE = "expo.modules.audio.action.PAUSE"
@@ -895,6 +925,40 @@ if (fs.existsSync(iosAudioPlayerPath)) {
     );
   }
 
+    // 4f. Throttling des événements périodiques de progression en arrière-plan (évite le Watchdog kill CPU iOS)
+  if (!audioPlayer.includes('lastBackgroundStatusEmitTime')) {
+    audioPlayer = audioPlayer.replace(
+      'var keepAudioSessionActive = false',
+      'var keepAudioSessionActive = false\n  private var lastBackgroundStatusEmitTime: TimeInterval = 0'
+    );
+    audioPlayer = audioPlayer.replace(
+      /timeToken = ref\.addPeriodicTimeObserver\(forInterval: interval, queue: nil\) \{ \[weak self\] time in\s*guard let self else \{\s*return\s*\}\s*self\.updateStatus\(with: \[\s*"currentTime": time\.seconds\s*\]\)\s*\}/,
+      `timeToken = ref.addPeriodicTimeObserver(forInterval: interval, queue: nil) { [weak self] time in
+      guard let self else { return }
+      #if os(iOS)
+      if UIApplication.shared.applicationState != .active {
+        let now = Date().timeIntervalSince1970
+        if now - self.lastBackgroundStatusEmitTime < 1.0 {
+          return
+        }
+        self.lastBackgroundStatusEmitTime = now
+      }
+      #endif
+      self.updateStatus(with: [
+        "currentTime": time.seconds
+      ])
+    }`
+    );
+  }
+
+  // 4g. Détachement immédiat de sampleBufferCallback lors de la désactivation de l'échantillonnage
+  if (!audioPlayer.includes('audioProcessor?.sampleBufferCallback = nil\n    }\n    updateAudioTap()')) {
+    audioPlayer = audioPlayer.replace(
+      'samplingEnabled = enabled\n    updateAudioTap()',
+      'samplingEnabled = enabled\n    if !enabled {\n      audioProcessor?.sampleBufferCallback = nil\n    }\n    updateAudioTap()'
+    );
+  }
+
   fs.writeFileSync(iosAudioPlayerPath, audioPlayer, 'utf8');
   console.log('[patch-expo-audio-android] iOS AudioPlayer.swift updated successfully.');
 }
@@ -923,6 +987,14 @@ if (fs.existsSync(iosAudioModulePath)) {
     audioModule = audioModule.replace(
       /private func deactivateSession\(\) \{\s*Task \{/,
       `private func deactivateSession() {\n    guard !shouldPlayInBackground else { return }\n    Task {`
+    );
+  }
+
+    // 5d. Reprise automatique sans exiger options.contains(.shouldResume) pour éviter la suspension après micro-interruption
+  if (!audioModule.includes('// Auto resume uninterrupted on iOS interruption end\n      resumeInterruptedPlayers()')) {
+    audioModule = audioModule.replace(
+      /if options\.contains\(\.shouldResume\) \{\s*resumeInterruptedPlayers\(\)\s*\}/,
+      `// Auto resume uninterrupted on iOS interruption end\n      resumeInterruptedPlayers()`
     );
   }
 
