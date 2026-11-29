@@ -6,7 +6,6 @@ import { normalizeTracks } from '../utils/audioStorage';
 export interface AppSettings {
   // Look & Feel
   theme: 'oled' | 'cyber' | 'violet' | 'carbon';
-  visualizerStyle: 'vinyl' | 'bars' | 'wave';
   richNotifications: boolean;
   language: 'fr' | 'en' | 'es' | 'de' | 'it';
 
@@ -64,7 +63,6 @@ export interface LastPlaybackSession {
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'oled',
-  visualizerStyle: 'bars',
   richNotifications: true,
   language: 'fr',
 
@@ -100,7 +98,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
 
   lockScreenControls: true,
   lockScreenAlbumArt: true,
-  lockScreenSeekButtons: true,
+  lockScreenSeekButtons: false,
   keepScreenAwake: false,
 };
 

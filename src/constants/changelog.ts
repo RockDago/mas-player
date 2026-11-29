@@ -29,6 +29,55 @@ export interface ChangelogRelease {
 export const CHANGELOG_DATA: Record<'fr' | 'en', ChangelogRelease[]> = {
   fr: [
     {
+      buildRange: 'Builds 1041-1050',
+      version: '1.2.0',
+      date: 'Novembre 2026',
+      sections: [
+        {
+          header: 'Nouvelle Interface & Visualiseur Orb :',
+          items: [
+            {
+              isCheck: true,
+              text: 'Nouveau visualiseur Orb réactif à l’audio (shader WebGL sur web avec repli natif fluide) remplaçant les anciens visualiseurs',
+            },
+            {
+              boldTitle: 'Affichage Adaptatif :',
+              text: 'nouveau système responsive (mobile, tablette et desktop) avec refonte de l’écran lecteur, de la bibliothèque et de la barre de progression',
+            },
+            {
+              boldTitle: 'Socle Technique :',
+              text: 'mise à jour vers Expo SDK 58, React Native 0.88 et React 19.3 avec amélioration des moteurs DSP natifs (Android/iOS) et Web Audio',
+            },
+          ],
+        },
+        {
+          header: 'Moteur Audio, Volume & Commandes :',
+          items: [
+            {
+              isCheck: true,
+              text: 'Fondu enchaîné (Crossfade) dual-player pour des transitions fluides et sans coupure entre les morceaux',
+            },
+            {
+              boldTitle: 'Synchronisation Volume Matériel :',
+              text: 'lecture et pilotage bidirectionnel du volume système Android et iOS directement depuis le bouton rotatif de l’égaliseur',
+            },
+            {
+              boldTitle: 'Commandes Casque & Écran Verrouillé :',
+              text: 'gestion multi-clic des boutons casque (lecture/pause, suivant, précédent) et restauration complète des notifications et contrôles iOS/Android',
+            },
+            {
+              boldTitle: 'Lecture en Arrière-Plan Stabilisée :',
+              text: 'protection Doze Mode Android (WakeLock et Foreground Service persistant) et optimisation CPU iOS en arrière-plan pour éviter les coupures',
+            },
+            {
+              boldTitle: 'Durée Réelle des Morceaux :',
+              text: 'extraction binaire automatique et affichage de la durée exacte de tous les titres importés dans la bibliothèque',
+            },
+          ],
+        },
+      ],
+    },
+    {
       buildRange: 'Builds 1033-1040',
       version: '1.1.0',
       date: 'Octobre 2026',
@@ -197,6 +246,55 @@ export const CHANGELOG_DATA: Record<'fr' | 'en', ChangelogRelease[]> = {
     },
   ],
   en: [
+    {
+      buildRange: 'Builds 1041-1050',
+      version: '1.2.0',
+      date: 'November 2026',
+      sections: [
+        {
+          header: 'New Interface & Orb Visualizer:',
+          items: [
+            {
+              isCheck: true,
+              text: 'New audio-reactive Orb visualizer (WebGL shader on web with smooth native fallback) replacing legacy visualizers',
+            },
+            {
+              boldTitle: 'Responsive Layout:',
+              text: 'adaptive layout support across mobile, tablet, and desktop with refreshed player, library, and progress bar UI',
+            },
+            {
+              boldTitle: 'Core Stack Upgrade:',
+              text: 'upgraded to Expo SDK 58, React Native 0.88, and React 19.3 with native DSP (Android/iOS) and Web Audio engine improvements',
+            },
+          ],
+        },
+        {
+          header: 'Audio Engine, Volume & Controls:',
+          items: [
+            {
+              isCheck: true,
+              text: 'Dual-player crossfade for seamless, gap-free transitions between tracks',
+            },
+            {
+              boldTitle: 'Hardware Volume Sync:',
+              text: 'bidirectional Android and iOS system volume sync controlled directly from the equalizer rotary knob',
+            },
+            {
+              boldTitle: 'Headset & Lock-Screen Controls:',
+              text: 'multi-click headset button handling (play/pause, next, previous) and restored iOS/Android lock-screen media controls',
+            },
+            {
+              boldTitle: 'Background Playback Stability:',
+              text: 'Android Doze Mode protection (WakeLock and persistent Foreground Service) and iOS background CPU throttling to prevent playback drops',
+            },
+            {
+              boldTitle: 'Accurate Track Durations:',
+              text: 'automatic binary duration extraction and display for all imported tracks in the library',
+            },
+          ],
+        },
+      ],
+    },
     {
       buildRange: 'Builds 1033-1040',
       version: '1.1.0',

@@ -1,11 +1,12 @@
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
+import { requireOptionalNativeModule } from 'expo-modules-core';
 import {
   createAudioPlayer,
   setAudioModeAsync,
   requestNotificationPermissionsAsync,
 } from 'expo-audio';
 import type { AudioPlayer } from 'expo-audio/build/AudioModule.types';
-import { getEffectiveEqualizerBands } from '../constants/presets';
+import { bassHeadroomDb, getEffectiveEqualizerBands } from '../constants/presets';
 import { DSPState } from '../types/audio';
 import { AppSettings } from './storageService';
 import { WebAudioEngine } from './webAudioEngine';
@@ -65,7 +66,6 @@ class UniversalPlayerManager {
   private player: AudioPlayer | null = null;
   private webAudio: HTMLAudioElement | null = null;
   private webEngine: WebAudioEngine | null = null;
-  private rafId: number | null = null;
   private intervalTimer: any = null;
   private onStatus: PlaybackCallback | null = null;
   private currentUri: string = '';
@@ -85,6 +85,9 @@ class UniversalPlayerManager {
   private remoteSub: { remove: () => void } | null = null;
   private playbackStatusSub: { remove: () => void } | null = null;
   private remoteCommandListeners = new Set<(action: RemoteCommandAction) => void>();
+  private webHeadsetClickCount = 0;
+  private webHeadsetClickTimer: ReturnType<typeof setTimeout> | null = null;
+  private webMediaKeyCleanup: (() => void) | null = null;
 
   // --- Détection de rythme -----------------------------------------
   /** Abonnement PCM natif, à retirer à chaque changement de piste. */
@@ -128,24 +131,117 @@ class UniversalPlayerManager {
    * app-locale, et l'UI affiche l'aide prévue pour ce cas.
    */
   private systemVolume: number | null = null;
-  private systemVolumeListeners = new Set<(volume: number) => void>();
+  private systemVolumeListeners = new Set<(volume: number | null) => void>();
+  private systemVolumeSub: { remove: () => void } | null = null;
+  private systemVolumeAppStateSub: { remove: () => void } | null = null;
+  private lastSystemVolumeWriteAt = 0;
 
-  /**
-   * Expose le volume système — aujourd'hui indéterminable, donc `null`.
-   *
-   * Renvoie une fonction de désabonnement. L'appelant garde son knob en
-   * attestation app-locale, sans crash ni faux positif.
-   */
-  subscribeSystemVolume(listener: (volume: number | null) => void): () => void {
-    // Aucun lecteur natif ne publie `AVAudioSession.outputVolume` : sans
-    // observation KVO, le volume système reste indéterminable partout. On
-    // annonce donc `null` sans condition, et l'appelant garde son knob en
-    // attestation app-locale — c'est le chemin qu'il sait déjà traiter.
-    this.systemVolume = null;
-    listener(null);
-    return () => {};
+  private getNativeSystemVolumeModule(): {
+    getSystemVolume?: () => number;
+    setSystemVolume?: (volumePercent: number) => void;
+    addListener?: (
+      eventName: string,
+      listener: (payload: { volume?: number }) => void
+    ) => { remove: () => void };
+  } | null {
+    if (Platform.OS === 'web') return null;
+    try {
+      return requireOptionalNativeModule('ExpoAudio');
+    } catch {
+      return null;
+    }
   }
 
+  private readNativeSystemVolume(): number | null {
+    const mod = this.getNativeSystemVolumeModule();
+    if (!mod || typeof mod.getSystemVolume !== 'function') return null;
+    try {
+      const raw = mod.getSystemVolume();
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+      return Math.round(Math.max(0, Math.min(100, raw)));
+    } catch {
+      return null;
+    }
+  }
+
+  private notifySystemVolume(volume: number | null) {
+    this.systemVolume = volume;
+    this.systemVolumeListeners.forEach((cb) => cb(volume));
+  }
+
+  private ensureSystemVolumeObservation() {
+    if (Platform.OS === 'web') return;
+    const mod = this.getNativeSystemVolumeModule();
+    if (!mod || typeof mod.getSystemVolume !== 'function') {
+      this.systemVolume = null;
+      return;
+    }
+    if (!this.systemVolumeSub && typeof mod.addListener === 'function') {
+      this.systemVolumeSub = mod.addListener('onSystemVolumeChange', (payload) => {
+        const raw = payload?.volume;
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) return;
+        if (Date.now() - this.lastSystemVolumeWriteAt < 180) return;
+        const clamped = Math.round(Math.max(0, Math.min(100, raw)));
+        if (clamped !== this.systemVolume) {
+          this.notifySystemVolume(clamped);
+        }
+      });
+    }
+    if (!this.systemVolumeAppStateSub) {
+      this.systemVolumeAppStateSub = AppState.addEventListener('change', (state) => {
+        if (state !== 'active') return;
+        const fresh = this.readNativeSystemVolume();
+        if (fresh !== null && fresh !== this.systemVolume) {
+          this.notifySystemVolume(fresh);
+        }
+      });
+    }
+  }
+
+  private teardownSystemVolumeObservation() {
+    if (this.systemVolumeSub) {
+      try { this.systemVolumeSub.remove(); } catch {}
+      this.systemVolumeSub = null;
+    }
+    if (this.systemVolumeAppStateSub) {
+      try { this.systemVolumeAppStateSub.remove(); } catch {}
+      this.systemVolumeAppStateSub = null;
+    }
+  }
+
+  subscribeSystemVolume(listener: (volume: number | null) => void): () => void {
+    if (Platform.OS === 'web') {
+      this.systemVolume = null;
+      listener(null);
+      return () => {};
+    }
+    this.systemVolumeListeners.add(listener);
+    this.ensureSystemVolumeObservation();
+    const initial = this.readNativeSystemVolume();
+    this.systemVolume = initial;
+    listener(initial);
+    return () => {
+      this.systemVolumeListeners.delete(listener);
+      if (this.systemVolumeListeners.size === 0) {
+        this.teardownSystemVolumeObservation();
+      }
+    };
+  }
+
+  setSystemVolume(volumePercent: number): boolean {
+    if (Platform.OS === 'web') return false;
+    const mod = this.getNativeSystemVolumeModule();
+    if (!mod || typeof mod.setSystemVolume !== 'function') return false;
+    const clamped = Math.round(Math.max(0, Math.min(100, volumePercent)));
+    this.lastSystemVolumeWriteAt = Date.now();
+    try {
+      mod.setSystemVolume(clamped);
+      this.notifySystemVolume(clamped);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   /** Dernier volume système connu, en pourcentage, ou `null` s'il est illisible. */
   getSystemVolume(): number | null {
     return this.systemVolume;
@@ -197,14 +293,16 @@ class UniversalPlayerManager {
         this.player.setActiveForLockScreen(
           true,
           {
-            title: targetMeta.title || 'MAS Player',
-            artist: targetMeta.artist || '',
-            albumTitle: targetMeta.album || '',
+            title: targetMeta.title?.trim() || 'MAS Player',
+            artist: targetMeta.artist?.trim() || targetMeta.album?.trim() || 'MAS Player',
+            albumTitle: targetMeta.album?.trim() || '',
             artworkUrl: validArtwork,
           },
           {
-            showSeekBackward: Boolean(this.lockScreenSettings.seekButtons),
-            showSeekForward: Boolean(this.lockScreenSettings.seekButtons),
+            showNextTrack: true,
+            showPreviousTrack: true,
+            showSeekBackward: false,
+            showSeekForward: false,
           }
         );
       } catch (e) {
@@ -516,6 +614,9 @@ class UniversalPlayerManager {
     this.unsubscribeRemoteCommands();
     try {
       this.remoteSub = (player as any).addListener('onRemoteCommand', (payload: any) => {
+        if (payload?.source === 'headset' && !this.headsetSettings.headsetButtons) {
+          return;
+        }
         const action = payload?.action;
         if (action === 'next' || action === 'previous') {
           this.dispatchRemoteCommand(action);
@@ -530,6 +631,94 @@ class UniversalPlayerManager {
     } catch (err) {
       console.warn('Remote command subscription warning:', err);
     }
+  }
+
+  private cancelWebHeadsetClicks() {
+    if (this.webHeadsetClickTimer) {
+      clearTimeout(this.webHeadsetClickTimer);
+      this.webHeadsetClickTimer = null;
+    }
+    this.webHeadsetClickCount = 0;
+  }
+
+  private ensureWebMediaKeyListener() {
+    if (Platform.OS !== 'web' || this.webMediaKeyCleanup || typeof window === 'undefined') {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!this.headsetSettings.headsetButtons) return;
+      if (e.repeat) return;
+
+      const key = e.key;
+      if (key === 'MediaTrackNext') {
+        e.preventDefault();
+        this.cancelWebHeadsetClicks();
+        this.dispatchRemoteCommand('next');
+      } else if (key === 'MediaTrackPrevious') {
+        e.preventDefault();
+        this.cancelWebHeadsetClicks();
+        this.dispatchRemoteCommand('previous');
+      } else if (key === 'MediaPlay') {
+        e.preventDefault();
+        this.cancelWebHeadsetClicks();
+        this.play();
+        this.dispatchRemoteCommand('play');
+      } else if (key === 'MediaPause' || key === 'MediaStop') {
+        e.preventDefault();
+        this.cancelWebHeadsetClicks();
+        this.pause();
+        this.dispatchRemoteCommand('pause');
+      } else if (key === 'MediaPlayPause') {
+        e.preventDefault();
+        if (this.webHeadsetClickTimer) {
+          clearTimeout(this.webHeadsetClickTimer);
+          this.webHeadsetClickTimer = null;
+        }
+        this.webHeadsetClickCount += 1;
+
+        if (this.webHeadsetClickCount >= 3) {
+          this.webHeadsetClickCount = 0;
+          this.dispatchRemoteCommand('previous');
+          return;
+        }
+
+        this.webHeadsetClickTimer = setTimeout(() => {
+          const clicks = this.webHeadsetClickCount;
+          this.webHeadsetClickCount = 0;
+          this.webHeadsetClickTimer = null;
+          if (clicks === 1) {
+            const isCurrentlyPlaying = Boolean(this.webAudio && !this.webAudio.paused);
+            if (isCurrentlyPlaying) {
+              this.pause();
+              this.dispatchRemoteCommand('pause');
+            } else {
+              this.play();
+              this.dispatchRemoteCommand('play');
+            }
+          } else if (clicks === 2) {
+            this.dispatchRemoteCommand('next');
+          } else {
+            this.dispatchRemoteCommand('previous');
+          }
+        }, 400);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    this.webMediaKeyCleanup = () => {
+      window.removeEventListener('keydown', onKeyDown);
+      this.cancelWebHeadsetClicks();
+    };
+  }
+
+  private teardownWebMediaKeyListener() {
+    if (this.webMediaKeyCleanup) {
+      try {
+        this.webMediaKeyCleanup();
+      } catch (_) {}
+      this.webMediaKeyCleanup = null;
+    }
+    this.cancelWebHeadsetClicks();
   }
 
   private unsubscribePlaybackStatus() {
@@ -565,23 +754,7 @@ class UniversalPlayerManager {
       this.intervalTimer = null;
     }
 
-    // 1 bis. Boucles web.
-    //
-    // Elles n'étaient annulées que dans `release()`, jamais entre deux pistes.
-    // `startWebProgressLoop` se re-garde d'elle-même, mais la pompe de rythme
-    // ne le faisait pas : entre deux morceaux, une boucle
-    // survivait et continuait de pousser `beatStore` depuis le moteur
-    // précédent, pendant que la piste suivante en lançait une autre. D'où des
-    // battements incohérents en cours de lecture, sur web seulement.
-    // La pompe de rythme a reçu le même garde dans `startWebBeatPump`.
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    if (this.webBeatRaf !== null) {
-      cancelAnimationFrame(this.webBeatRaf);
-      this.webBeatRaf = null;
-    }
+    this.stopWebBeatPump();
 
     // 2. Chien de garde et détection de rythme
     this.stopBeatWatchdog();
@@ -650,6 +823,7 @@ class UniversalPlayerManager {
       if (Platform.OS === 'android') {
         void requestNotificationPermissionsAsync().catch(() => {});
       }
+      if (loadId !== this.currentLoadId) return;
     }
 
     if (Platform.OS === 'web') {
@@ -657,43 +831,49 @@ class UniversalPlayerManager {
       let effectiveUri = uri;
       if (trackId) {
         effectiveUri = await getLiveWebTrackUri(trackId, uri);
+        if (loadId !== this.currentLoadId) return;
       }
       this.currentUri = effectiveUri;
 
       // Un seul élément audio pour toute la session tant que le moteur est actif :
       // MediaElementAudioSourceNode ne peut être attaché qu'une fois par élément.
-      // Si webEngine n'est pas encore initialisé, on s'assure d'avoir un élément neuf.
-      if (!this.webAudio || !this.webEngine) {
-        if (this.webAudio) {
-          try {
-            this.webAudio.pause();
-            this.webAudio.src = '';
-          } catch (_) {}
-        }
-        this.webAudio = new Audio();
-        this.webAudio.onended = () => {
-          if (this.onStatus) {
-            const dur = this.webAudio?.duration;
-            const validDur = dur && !isNaN(dur) && isFinite(dur) && dur > 0 ? dur : 1;
-            this.onStatus({
-              currentTime: validDur,
-              duration: validDur,
-              isPlaying: false,
-              didFinish: true,
-            });
-          }
-        };
-      }
-
-      const audio = this.webAudio;
+      const audio = this.webAudio ?? (this.webAudio = new Audio());
+      const publishStatus = (didFinish = false) => {
+        if (loadId !== this.currentLoadId) return;
+        const playing = !audio.paused && !audio.ended;
+        beatStore.setPlaying(playing);
+        this.onStatus?.({
+          currentTime: audio.currentTime || 0,
+          duration: Number.isFinite(audio.duration) ? audio.duration : 0,
+          isPlaying: playing,
+          didFinish,
+        });
+      };
+      audio.ontimeupdate = () => publishStatus();
+      audio.onplaying = () => {
+        if (loadId !== this.currentLoadId || audio.paused) return;
+        this.startWebBeatPump();
+        publishStatus();
+      };
+      audio.onpause = () => {
+        if (loadId !== this.currentLoadId || !audio.paused) return;
+        this.stopWebBeatPump();
+        publishStatus();
+      };
+      audio.onended = () => {
+        if (loadId !== this.currentLoadId || !audio.ended) return;
+        this.stopWebBeatPump();
+        publishStatus(true);
+      };
 
       // Écouteur d'erreur avec récupération dynamique depuis IndexedDB
       audio.onerror = async () => {
         const err = audio.error;
-        if (!audio.src) return;
+        if (loadId !== this.currentLoadId || !audio.src) return;
         console.warn(`[WebAudio] Erreur lecture "${meta?.title || uri}": code=${err?.code} message=${err?.message}`);
         if (trackId && effectiveUri === uri) {
           const fresh = await getLiveWebTrackUri(trackId, '');
+          if (loadId !== this.currentLoadId) return;
           if (fresh && fresh !== uri && fresh.length > 0) {
             console.log('[WebAudio] Récupération réussie depuis IndexedDB');
             effectiveUri = fresh;
@@ -708,14 +888,14 @@ class UniversalPlayerManager {
       };
 
       // Écouteur de métadonnées pour propager immédiatement la vraie durée
+      let pendingSeek = initialPositionSeconds;
       audio.onloadedmetadata = () => {
-        if (this.onStatus && audio.duration && !isNaN(audio.duration) && isFinite(audio.duration) && audio.duration > 0) {
-          this.onStatus({
-            currentTime: audio.currentTime || 0,
-            duration: audio.duration,
-            isPlaying: !audio.paused,
-          });
+        if (loadId !== this.currentLoadId) return;
+        if (pendingSeek && pendingSeek > 0) {
+          audio.currentTime = pendingSeek;
+          pendingSeek = undefined;
         }
+        publishStatus();
       };
 
       if (!this.webEngine && WebAudioEngine.isSupported()) {
@@ -742,16 +922,18 @@ class UniversalPlayerManager {
       this.setVolume(this.currentVolume);
 
       // Intégration MediaSession pour la lecture arrière-plan / notification sur navigateur / Safari iOS
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && meta) {
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         try {
-          navigator.mediaSession.metadata = new MediaMetadata({
-            title: meta.title || 'MAS Player',
-            artist: meta.artist || '',
-            album: meta.album || '',
-            artwork: meta.artwork
-              ? [{ src: meta.artwork, sizes: '512x512', type: 'image/png' }]
-              : [],
-          });
+          if (meta) {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: meta.title || 'MAS Player',
+              artist: meta.artist || '',
+              album: meta.album || '',
+              artwork: meta.artwork
+                ? [{ src: meta.artwork, sizes: '512x512', type: 'image/png' }]
+                : [],
+            });
+          }
 
           navigator.mediaSession.setActionHandler('play', () => {
             this.play();
@@ -777,18 +959,9 @@ class UniversalPlayerManager {
         }
       }
 
-      if (initialPositionSeconds && initialPositionSeconds > 0) {
-        const applySeek = () => {
-          try {
-            audio.currentTime = initialPositionSeconds;
-          } catch (_) {}
-        };
-        if (audio.readyState >= 1) {
-          applySeek();
-        } else {
-          audio.addEventListener('loadedmetadata', applySeek, { once: true });
-        }
-      }
+      this.ensureWebMediaKeyListener();
+
+      beatStore.reset();
 
       if (autoPlay) {
         // Bloqué tant qu'aucun geste utilisateur n'a eu lieu : le rejeu est
@@ -798,11 +971,6 @@ class UniversalPlayerManager {
         audio.pause();
       }
 
-      this.startWebProgressLoop();
-      // Après `startWebProgressLoop` : la pompe doit lire `this.webEngine`, et il
-      // vient d'être construit ci-dessus.
-      beatStore.reset();
-      this.startWebBeatPump();
       return;
     }
 
@@ -835,13 +1003,13 @@ class UniversalPlayerManager {
       if (isCrossfading && this.player) {
         // En mode fondu enchaîné : l'ancien lecteur est détaché et passe en fondu sortant en parallèle
         const oldPlayer = this.player;
+        this.stopNativeBeatSampling();
         this.player = null;
         if (this.intervalTimer) {
           clearInterval(this.intervalTimer);
           this.intervalTimer = null;
         }
         this.unsubscribeRemoteCommands();
-        this.stopNativeBeatSampling();
         this.stopBeatWatchdog();
         this.startCrossfadeNative(oldPlayer, xfadeDuration);
       } else {
@@ -937,11 +1105,6 @@ class UniversalPlayerManager {
   }
 
   /**
-   * Boucle de progression web. `requestAnimationFrame` remplace le setInterval
-   * à 250 ms : c'est la seule source de temps réel côté navigateur, et elle est
-   * synchronisée avec le rendu, donc sans tearing visible sur la barre de seek.
-   */
-  /**
    * Lance ou ajuste l'intervalle du timer de progression natif.
    * En avant-plan : 250 ms (fluidité UI réactive).
    * En arrière-plan : 1000 ms pour minimiser l'utilisation CPU et éliminer
@@ -965,10 +1128,10 @@ class UniversalPlayerManager {
       const xfadeDur = this.audioEngineSettings.crossfade
         ? this.audioEngineSettings.crossfadeDuration
         : 0;
-      const threshold = (xfadeDur > 0 && dur > xfadeDur * 2) ? xfadeDur : 0.25;
+      const canCrossfade = xfadeDur > 0 && dur > xfadeDur * 2;
 
       let didFinish = false;
-      if (isPlaying && dur > 0 && cur >= dur - threshold) {
+      if (isPlaying && canCrossfade && cur >= dur - xfadeDur) {
         if (!this.didFinishEmitted) {
           this.didFinishEmitted = true;
           didFinish = true;
@@ -988,62 +1151,13 @@ class UniversalPlayerManager {
     }, intervalMs);
   }
 
-  private startWebProgressLoop() {
-    if (Platform.OS !== 'web') return;
-    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
-
-    const tick = () => {
-      const audio = this.webAudio;
-      if (audio && this.onStatus) {
-        beatStore.setPlaying(!audio.paused);
-        const rawDur = audio.duration;
-        const validDur = rawDur && !isNaN(rawDur) && isFinite(rawDur) && rawDur > 0 ? rawDur : 0;
-
-        const xfadeDur = this.audioEngineSettings.crossfade
-          ? this.audioEngineSettings.crossfadeDuration
-          : 0;
-        const threshold = (xfadeDur > 0 && validDur > xfadeDur * 2) ? xfadeDur : 0.25;
-
-        let didFinish = false;
-        if (!audio.paused && validDur > 0 && audio.currentTime >= validDur - threshold) {
-          if (!this.didFinishEmitted) {
-            this.didFinishEmitted = true;
-            didFinish = true;
-          }
-        }
-
-        this.onStatus({
-          currentTime: audio.currentTime || 0,
-          duration: validDur,
-          isPlaying: !audio.paused,
-          didFinish,
-        });
-      }
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
+  private stopWebBeatPump() {
+    if (this.webBeatRaf !== null) cancelAnimationFrame(this.webBeatRaf);
+    this.webBeatRaf = null;
   }
 
-  /**
-   * Pompe la détection de rythme web depuis l'`AnalyserNode`.
-   *
-   * Partage la boucle `startWebProgressLoop` : même `requestAnimationFrame`,
-   * donc ~60 Hz sans boucle supplémentaire. Le tampon est alloué une seule fois
-   * et réutilisé — `getFloatTimeDomainData` exige une longueur égale au
-   * `fftSize`, et allouer à chaque frame imposerait un GC à 60 Hz.
-   */
   private startWebBeatPump() {
-    if (Platform.OS !== 'web') return;
-    if (!this.webEngine) return;
-    // Garde anti-double-boucle, comme dans `startWebProgressLoop`.
-    //
-    // Cette fonction est appelée à CHAQUE chargement de piste. Sans cette
-    // annulation, le `webBeatRaf` d'origine n'était jamais annulé et sa
-    // closure survivait : après dix morceaux, dix boucles tournaient à 60 Hz,
-    // chacune poussant le même tampon vers `beatStore` — dix fois le travail
-    // CPU et un tempo de détection faussé. Le symptôme (battement décalé après
-    // quelques pistes) n'apparaît qu'après usage, jamais au premier morceau.
-    if (this.webBeatRaf !== null) cancelAnimationFrame(this.webBeatRaf);
+    if (!this.webEngine || this.webBeatRaf !== null) return;
     if (!this.webBeatBuffer) {
       this.webBeatBuffer = new Float32Array(WEB_ANALYSER_BUFFER_SIZE);
     }
@@ -1189,6 +1303,11 @@ class UniversalPlayerManager {
         this.webEngine.resume().catch(() => {});
       }
       this.webAudio.play().catch(() => {});
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'playing';
+        } catch (_) {}
+      }
     } else if (this.player) {
       this.player.play();
       // Même raison qu'après un seek : la reprise relance aussi le flux.
@@ -1209,6 +1328,11 @@ class UniversalPlayerManager {
     }
     if (Platform.OS === 'web' && this.webAudio) {
       this.webAudio.pause();
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'paused';
+        } catch (_) {}
+      }
     } else if (this.player) {
       this.player.pause();
     }
@@ -1294,7 +1418,8 @@ class UniversalPlayerManager {
   setEqualizer(dsp: DSPState) {
     const bands = getEffectiveEqualizerBands(dsp.bands, dsp.bass, dsp.treble);
 
-    this.currentEqualizer = { ...dsp, bands };
+    const preamp = Math.max(-6, dsp.preamp - bassHeadroomDb(bands));
+    this.currentEqualizer = { ...dsp, bands, preamp };
     this.applyEqualizer();
   }
 
@@ -1347,9 +1472,9 @@ class UniversalPlayerManager {
   }
 
   async stop() {
-    this.cleanupFadingPlayer();
+    const stopId = ++this.currentLoadId;
     await this.stopCurrentPlayback();
-    if (this.onStatus) {
+    if (this.currentLoadId === stopId && this.onStatus) {
       this.onStatus({
         currentTime: 0,
         duration: 1,
@@ -1359,26 +1484,21 @@ class UniversalPlayerManager {
   }
 
   release() {
+    ++this.currentLoadId;
+    this.unsubscribePlaybackStatus();
     this.cleanupFadingPlayer();
     if (this.intervalTimer) clearInterval(this.intervalTimer);
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    // La pompe de rythme a sa propre boucle : l'annuler ici, sinon elle
-    // continuerait de lire un moteur déjà détruit.
     this.stopBeatWatchdog();
-    if (this.webBeatRaf !== null) {
-      cancelAnimationFrame(this.webBeatRaf);
-      this.webBeatRaf = null;
-    }
+    this.stopWebBeatPump();
     this.stopNativeBeatSampling();
     beatStore.setPlaying(false);
     beatStore.setSource('none');
     beatStore.reset();
+    this.teardownSystemVolumeObservation();
     this.systemVolumeListeners.clear();
     this.systemVolume = null;
     this.unsubscribeRemoteCommands();
+    this.teardownWebMediaKeyListener();
     if (this.webAudio) {
       this.webAudio.pause();
       this.webAudio.src = '';

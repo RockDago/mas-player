@@ -2,7 +2,7 @@
   "expo": {
     "name": "MAS Player",
     "slug": "mas-player",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#000000",
@@ -69,7 +69,8 @@
             }
           }
         }
-      ]
+      ],
+      "expo-status-bar"
     ],
     "web": {
       "name": "MAS Player",

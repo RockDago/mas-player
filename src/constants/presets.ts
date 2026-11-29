@@ -268,41 +268,28 @@ export function reverbFeedbackFor(rt60Seconds: number): number {
  */
 export const REVERB_GAIN_COMPENSATION_DB = -3;
 
-/**
- * Poids des knobs Bass et Treble, redistribués le 10 octobre 2026.
- *
- * L'ancien Bass pesait `[0,55 ; 0,30 ; 0 ; 0]` — les deux premières bandes, 31 et
- * 62 Hz, et **rien** au-dessus. Or 31 Hz est hors d'oreille sur un petit
- * haut-parleur : elle ne s'entend pas, elle fait seulement bouger le cône sur une
- * fréquence qu'il ne restitue pas. Mesuré à knob à fond (+12), la version
- * ancienne livrait **0,63 dB** dans la zone où le grave s'entend (100–250 Hz)
- * contre **7,28 dB** à 31 Hz — soit 11,5 fois plus d'énergie dans le vide que
- * dans le grave utile. C'est exactement le symptôme « le bass ne marche pas
- * très bien » : le knob bouge, l'oreille ne reçoit rien.
- *
- * Le poids est donc déplacé vers le fundamental (125 Hz) et son premier
- * harmonique (250 Hz), avec 62 Hz conservé pour la palpabilité. 31 Hz reste
- * présent mais **borné à ~+5 dB** à fond : assez pour qu'un gros haut-parleur ou
- * un casque le restitue, jamais assez pour faire du bruit de cône.
- *
- * Même traitement côté Treble : 2 kHz tombe de 4,6 à ~2 dB. Cette bande est la
- * zone de la sibilance — une brillance qui la pousse devient criarde, alors que
- * 8 et 16 kHz portent la « brillance » perçue. L'aigu moyen utile monte malgré
- * tout, parce que le knob travaille désormais là où l'oreille est sensible.
- *
- * Mesuré à +12 / −12, preset à plat :
- *
- *   | zone        | avant | après |
- *   |-------------|-------|-------|
- *   | 125 Hz      | +1,1  | +9,3  |
- *   | utile 100-250 | +0,63 | +6,75 |
- *   | 31 Hz (inutile) | +7,28 | +5,13 |
- *
- * Les poids sont appliqués par `getEffectiveEqualizerBands`, que le web ET le
- * natif consomment : les deux plateformes partagent donc cette loi sans la
- * réimplémenter.
- */
-export const BASS_WEIGHTS = [0.20, 0.78, 0.72, 0.35];
+// Shape the bass around 62–125 Hz with a light touch at both ends.
+export const BASS_WEIGHTS = [0.03, 0.16, 0.20, 0.08];
+
+/** Static headroom for overlapping bass boosts, independent of playback level. */
+export function bassHeadroomDb(bands: number[]): number {
+  const boosts = BASS_WEIGHTS.map((_, i) => Math.max(0, bands[i] ?? 0));
+  if (!boosts.some(gain => gain > 0)) return 0;
+
+  let peak = 0;
+  // Sample the boosted region in twelfths of an octave, including all four centres.
+  for (let step = -12; step <= 48; step++) {
+    const frequency = 31.25 * 2 ** (step / 12);
+    let gain = 0;
+    for (let i = 0; i < boosts.length; i++) {
+      gain += bandMagnitudeDb(frequency, MAS_PLAYER_BAND_FREQUENCIES[i], boosts[i]);
+    }
+    peak = Math.max(peak, gain);
+  }
+  // Keep moderate boosts audible. Reserve more headroom as adjacent boosts stack up.
+  return Math.min(6, 0.2 * peak + 0.45 * Math.max(0, peak - 4));
+}
+
 /**
  * 16 kHz pèse 0,92 et non 1,0 : à 1,0 c'est la première bande à toucher le
  * plafond, et le clamp la figeait (voir `getEffectiveEqualizerBands`). Ce poids
@@ -312,26 +299,7 @@ export const BASS_WEIGHTS = [0.20, 0.78, 0.72, 0.35];
  */
 export const TREBLE_WEIGHTS: { [idx: number]: number } = { 6: 0.05, 7: 0.28, 8: 0.70, 9: 0.92 };
 
-/**
- * Construit un preset avec un préampli épinglé à 0 dB.
- *
- * ⚠ Décision du 10 octobre 2026, explicite : le préampli doit toujours rester à 0.
- *
- * Ce fichier a porté jusque-là un préampli *dérivé* du pic réel de chaque courbe
- * (`autoPreampDb`), précisément parce que le limiteur est un plafond dur et qu'un
- * preset au-dessus de 0 dBFS s'écrête au lieu de se compresser. C'est cette
- * compensation qui est retirée ici, sur demande — le préampli n'est plus une
- * grandeur dérivée, c'est une constante.
- *
- * Conséquence assumée : `bass`, `bass-profond` et `electro` sortent la chaîne
- * jusqu'à **+9,3 dBFS** (mesuré via `responsePeakDb`). Le limiteur les écrête
- * donc sur les crêtes. C'est le prix explicite du préampli à 0, et il ne
- * disparaît pas en réécrivant cette fonction : il se règle en bornant les
- * `bands` du preset concerné.
- *
- * `makePreset` reste en place malgré tout : c'est le point unique où l'invariance
- * est écrite, donc le futur preset qui dériverait son préampli se voit ici.
- */
+/** Les courbes d’usine gardent le préampli à 0 dB. */
 function makePreset(
   preset: Omit<EqualizerPreset, 'preamp'>
 ): EqualizerPreset {
@@ -357,31 +325,31 @@ export const DEFAULT_PRESETS: EqualizerPreset[] = [
     id: 'bass',
     name: 'Bass',
     description: 'Profondeur perçue sur le grave audible (100–250 Hz), sans effort dans le sous-grave.',
-    bands: [0.5, 5.0, 7.0, 3.5, -0.5, 0, 0, 0.5, 1, 1],
+    bands: [0, 2, 3.1, 1, -0.25, 0, 0.4, 0.8, 0.4, 0],
   }),
   makePreset({
     id: 'bass-profond',
     name: 'Bass Profond',
     description: 'Sub et grave audible poussés ensemble, sous-grave borné pour ménager le haut-parleur.',
-    bands: [4.5, 7.0, 8.5, 4.0, -1.5, 0, 0.5, 1.5, 2, 2],
+    bands: [1, 3.3, 2.4, 0.6, -0.25, 0, 0.4, 0.8, 0.4, 0],
   }),
   makePreset({
     id: 'rock',
     name: 'Rock & Metal',
     description: 'Courbe en V : basses percutantes, médiums creusés, cymbales précises.',
-    bands: [6, 4, 2, -1, -2, 0, 2, 4, 5, 5],
+    bands: [2, 3, 1, -1, -2, -0.5, 1.5, 2.5, 2, 1],
   }),
   makePreset({
     id: 'pop',
     name: 'Pop / Modern Hits',
     description: 'Clarté dynamique des voix avec des basses rondes et chaleureuses.',
-    bands: [4, 3, 1, 1, 3, 2, 2, 3, 4, 4],
+    bands: [1, 2, 1, -1, -0.5, 1, 2, 1.5, 1, 1],
   }),
   makePreset({
     id: 'electro',
     name: 'Electro / EDM / Club',
     description: 'Grave profonde et brillance des synthés sans distorsion.',
-    bands: [8, 6, 4, 1, -1, 1, 3, 5, 6, 7],
+    bands: [3.5, 3, 1, -1, -1.5, 0, 1, 1.5, 2, 2.5],
   }),
   makePreset({
     id: 'jazz',
@@ -393,13 +361,13 @@ export const DEFAULT_PRESETS: EqualizerPreset[] = [
     id: 'vocal',
     name: 'Vocal Boost / Clarté',
     description: 'Attenue les grondements et met en avant la présence des voix.',
-    bands: [-3, -3, -1, 2, 5, 4, 3, 3, 4, 5],
+    bands: [-4, -3, -1, -1, 0, 1.5, 2.5, 1.5, 0, 1],
   }),
   makePreset({
     id: 'acoustic',
     name: 'Acoustique & Classique',
     description: 'Transparence naturelle, cordes cristallines et aération sonore.',
-    bands: [2, 1, 1, 0, 1, 2, 3, 4, 4, 4],
+    bands: [0, 0.5, 1, 0, -0.5, 0.5, 1, 1.5, 1, 2],
   }),
 
   // --- Préréglages « studio » ---------------------------------------------
@@ -429,6 +397,7 @@ export const DEFAULT_PRESETS: EqualizerPreset[] = [
   }),
   makePreset({
     id: 'wide-cinematic',
+    stereoExpansion: 24,
     name: 'Large / Cinématique',
     description: 'Image stéréo élargie, présence nette, graves discrets.',
     bands: [0, 0, 0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1],

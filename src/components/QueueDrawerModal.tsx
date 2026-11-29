@@ -18,6 +18,7 @@ import { Track } from '../types/audio';
 import { formatTime } from '../services/audioService';
 import { AnimeBackground } from './AnimeBackground';
 import { LanguageCode, getTranslation } from '../i18n/translations';
+import { useResponsive } from '../hooks/useResponsive';
 
 interface QueueDrawerModalProps {
   visible: boolean;
@@ -47,6 +48,7 @@ export const QueueDrawerModal: React.FC<QueueDrawerModalProps> = ({
   // Marge système mesurée, lue par contexte : le tiroir est monté hors de
   // l'écran et n'en hérite pas. Voir src/theme/insets.ts.
   const insets = useScreenInsets();
+  const { drawerMaxWidth } = useResponsive();
   return (
     <Modal
       visible={visible}
@@ -66,7 +68,7 @@ export const QueueDrawerModal: React.FC<QueueDrawerModalProps> = ({
 
         {/* Drawer sliding in from left */}
         <SafeAreaView
-          style={styles.drawerContainer}
+          style={[styles.drawerContainer, { maxWidth: drawerMaxWidth }]}
           edges={['left', 'right', 'bottom']}
         >
           <AnimeBackground

@@ -199,8 +199,13 @@ export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
 
     // Catégories Bibliothèque
     cat_all_songs: 'Tous les morceaux',
+    cat_songs_short: 'Morceaux',
     cat_playlists: 'Playlists',
+    cat_favorites: 'Favoris',
     cat_folders: 'Dossiers',
+    tracksCountShort: '{count} morceau(x)',
+    playlistsCountShort: '{count} playlist(s)',
+    foldersCountShort: '{count} dossier(s)',
     cat_folders_hierarchy: 'Arborescence dossiers',
     cat_albums: 'Albums',
     cat_artists: 'Artistes',
@@ -471,8 +476,13 @@ export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
 
     // Library Categories
     cat_all_songs: 'All Songs',
+    cat_songs_short: 'Songs',
     cat_playlists: 'Playlists',
+    cat_favorites: 'Favorites',
     cat_folders: 'Folders',
+    tracksCountShort: '{count} track(s)',
+    playlistsCountShort: '{count} playlist(s)',
+    foldersCountShort: '{count} folder(s)',
     cat_folders_hierarchy: 'Folders Hierarchy',
     cat_albums: 'Albums',
     cat_artists: 'Artists',
@@ -743,8 +753,13 @@ export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
 
     // Categorías de la biblioteca
     cat_all_songs: 'Todas las canciones',
+    cat_songs_short: 'Canciones',
     cat_playlists: 'Listas de reproducción',
+    cat_favorites: 'Favoritos',
     cat_folders: 'Carpetas',
+    tracksCountShort: '{count} canción(es)',
+    playlistsCountShort: '{count} lista(s)',
+    foldersCountShort: '{count} carpeta(s)',
     cat_folders_hierarchy: 'Jerarquía de carpetas',
     cat_albums: 'Álbumes',
     cat_artists: 'Artistas',
@@ -1015,8 +1030,13 @@ export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
 
     // Bibliothekskategorien
     cat_all_songs: 'Alle Titel',
+    cat_songs_short: 'Titel',
     cat_playlists: 'Wiedergabelisten',
+    cat_favorites: 'Favoriten',
     cat_folders: 'Ordner',
+    tracksCountShort: '{count} Titel',
+    playlistsCountShort: '{count} Playlist(s)',
+    foldersCountShort: '{count} Ordner',
     cat_folders_hierarchy: 'Ordnerhierarchie',
     cat_albums: 'Alben',
     cat_artists: 'Künstler',
@@ -1287,8 +1307,13 @@ export const TRANSLATIONS: Record<LanguageCode, Record<string, string>> = {
 
     // Categorie Libreria
     cat_all_songs: 'Tutti i brani',
+    cat_songs_short: 'Brani',
     cat_playlists: 'Playlist',
+    cat_favorites: 'Preferiti',
     cat_folders: 'Cartelle',
+    tracksCountShort: '{count} brano/i',
+    playlistsCountShort: '{count} playlist',
+    foldersCountShort: '{count} cartella/e',
     cat_folders_hierarchy: 'Gerarchia cartelle',
     cat_albums: 'Album',
     cat_artists: 'Artisti',

@@ -176,15 +176,24 @@ class AudioControlsService : MediaSessionService() {
     createNotificationChannelIfNeeded()
   }
 
-  fun AudioPlayer.notifyRemoteCommand(action: String) {
+  fun AudioPlayer.notifyRemoteCommand(action: String, source: String? = null) {
     try {
-      emit("onRemoteCommand", mapOf("action" to action))
+      val payload = if (source != null) {
+        mapOf("action" to action, "source" to source)
+      } else {
+        mapOf("action" to action)
+      }
+      emit("onRemoteCommand", payload)
     } catch (e: Exception) {
       appContext?.jsLogger?.error(
         getPlaybackServiceErrorMessage("Failed to forward remote command to JS"),
         e
       )
     }
+  }
+
+  fun notifyCurrentPlayerRemoteCommand(action: String, source: String? = null) {
+    currentPlayer?.notifyRemoteCommand(action, source)
   }
 
   private fun shouldPlayInSilentMode(): Boolean {
@@ -237,13 +246,18 @@ class AudioControlsService : MediaSessionService() {
 
     val builder = NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
-      .setContentTitle(currentMetadata?.title ?: "\\u200E")
-      .setContentText(currentMetadata?.artist)
-      .setSubText(currentMetadata?.albumTitle)
+      .setContentTitle(currentMetadata?.title?.takeIf { it.isNotBlank() } ?: "MAS Player")
+      .setContentText(
+        currentMetadata?.artist?.takeIf { it.isNotBlank() }
+          ?: currentMetadata?.albumTitle?.takeIf { it.isNotBlank() }
+          ?: "MAS Player"
+      )
+      .setSubText(currentMetadata?.albumTitle?.takeIf { it.isNotBlank() })
       .setLargeIcon(currentArtwork)
       .setContentIntent(buildContentIntent())
       .setAutoCancel(false)
       .setOngoing(session.player.isPlaying)
+      .setShowWhen(false)
       .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
       .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
       .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -672,7 +686,12 @@ if (fs.existsSync(audioPlayerPath)) {
 // ── 2. Patch AudioMediaSessionCallback.kt ─────────────────────────────────────
 const newSessionCallbackContent = `package expo.modules.audio.service
 
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.KeyEvent
 import androidx.media3.common.Player
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
@@ -683,6 +702,142 @@ import com.google.common.util.concurrent.ListenableFuture
 
 @OptIn(UnstableApi::class)
 class AudioMediaSessionCallback : MediaSession.Callback {
+  private val headsetClickHandler = Handler(Looper.getMainLooper())
+  private var headsetClickCount = 0
+  private var headsetClickRunnable: Runnable? = null
+
+  companion object {
+    private const val MULTI_CLICK_WINDOW_MS = 400L
+  }
+
+  private fun cancelPendingHeadsetClicks() {
+    headsetClickRunnable?.let { headsetClickHandler.removeCallbacks(it) }
+    headsetClickRunnable = null
+    headsetClickCount = 0
+  }
+
+  private fun togglePlayPauseFromHeadset(session: MediaSession) {
+    if (session.player.isPlaying) {
+      session.player.pause()
+      try {
+        AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("pause", "headset")
+      } catch (_: Exception) {}
+    } else {
+      session.player.play()
+      try {
+        AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("play", "headset")
+      } catch (_: Exception) {}
+    }
+  }
+
+  override fun onMediaButtonEvent(
+    session: MediaSession,
+    controllerInfo: MediaSession.ControllerInfo,
+    intent: Intent
+  ): Boolean {
+    if (intent.action != Intent.ACTION_MEDIA_BUTTON) {
+      return super.onMediaButtonEvent(session, controllerInfo, intent)
+    }
+
+    val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+    } else {
+      @Suppress("DEPRECATION")
+      intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+    }
+    if (keyEvent == null) {
+      return super.onMediaButtonEvent(session, controllerInfo, intent)
+    }
+
+    val keyCode = keyEvent.keyCode
+    val isHandledKey = keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+      keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+      keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+      keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
+      keyCode == KeyEvent.KEYCODE_MEDIA_STOP ||
+      keyCode == KeyEvent.KEYCODE_MEDIA_NEXT ||
+      keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS
+
+    if (!isHandledKey) {
+      return super.onMediaButtonEvent(session, controllerInfo, intent)
+    }
+
+    if (keyEvent.action != KeyEvent.ACTION_DOWN || keyEvent.repeatCount > 0) {
+      return true
+    }
+
+    when (keyCode) {
+      KeyEvent.KEYCODE_MEDIA_NEXT -> {
+        cancelPendingHeadsetClicks()
+        try {
+          AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("next", "headset")
+        } catch (_: Exception) {}
+        return true
+      }
+      KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+        cancelPendingHeadsetClicks()
+        try {
+          AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("previous", "headset")
+        } catch (_: Exception) {}
+        return true
+      }
+      KeyEvent.KEYCODE_MEDIA_PLAY -> {
+        cancelPendingHeadsetClicks()
+        session.player.play()
+        try {
+          AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("play", "headset")
+        } catch (_: Exception) {}
+        return true
+      }
+      KeyEvent.KEYCODE_MEDIA_PAUSE,
+      KeyEvent.KEYCODE_MEDIA_STOP -> {
+        cancelPendingHeadsetClicks()
+        session.player.pause()
+        try {
+          AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("pause", "headset")
+        } catch (_: Exception) {}
+        return true
+      }
+      KeyEvent.KEYCODE_HEADSETHOOK,
+      KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+        headsetClickRunnable?.let { headsetClickHandler.removeCallbacks(it) }
+        headsetClickCount += 1
+
+        if (headsetClickCount >= 3) {
+          headsetClickCount = 0
+          headsetClickRunnable = null
+          try {
+            AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("previous", "headset")
+          } catch (_: Exception) {}
+          return true
+        }
+
+        val runnable = Runnable {
+          val clicks = headsetClickCount
+          headsetClickCount = 0
+          headsetClickRunnable = null
+          when (clicks) {
+            1 -> togglePlayPauseFromHeadset(session)
+            2 -> {
+              try {
+                AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("next", "headset")
+              } catch (_: Exception) {}
+            }
+            else -> {
+              try {
+                AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("previous", "headset")
+              } catch (_: Exception) {}
+            }
+          }
+        }
+        headsetClickRunnable = runnable
+        headsetClickHandler.postDelayed(runnable, MULTI_CLICK_WINDOW_MS)
+        return true
+      }
+    }
+
+    return super.onMediaButtonEvent(session, controllerInfo, intent)
+  }
   override fun onConnect(
     session: MediaSession,
     controller: MediaSession.ControllerInfo
@@ -787,6 +942,49 @@ if (fs.existsSync(sessionCallbackPath)) {
   console.log('[patch-expo-audio-android] AudioMediaSessionCallback.kt updated successfully.');
 }
 
+// ── 2bis. Patch MetadataInjectingPlayer.kt (Next/Previous commands & SystemUI) ─
+const metadataInjectingPlayerPath = path.join(expoAudioAndroidDir, 'service', 'MetadataInjectingPlayer.kt');
+if (fs.existsSync(metadataInjectingPlayerPath)) {
+  let metadataPlayer = fs.readFileSync(metadataInjectingPlayerPath, 'utf8');
+  if (!metadataPlayer.includes('override fun getAvailableCommands(): Player.Commands')) {
+    metadataPlayer = metadataPlayer.replace(
+      '  override fun getMediaMetadata(): MediaMetadata {',
+      `  override fun getAvailableCommands(): Player.Commands {
+    return super.getAvailableCommands().buildUpon()
+      .add(Player.COMMAND_SEEK_TO_NEXT)
+      .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+      .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+      .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+      .build()
+  }
+
+  override fun seekToNext() {
+    try {
+      AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("next")
+    } catch (_: Exception) {}
+  }
+
+  override fun seekToNextMediaItem() {
+    seekToNext()
+  }
+
+  override fun seekToPrevious() {
+    try {
+      AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("previous")
+    } catch (_: Exception) {}
+  }
+
+  override fun seekToPreviousMediaItem() {
+    seekToPrevious()
+  }
+
+  override fun getMediaMetadata(): MediaMetadata {`
+    );
+    fs.writeFileSync(metadataInjectingPlayerPath, metadataPlayer, 'utf8');
+    console.log('[patch-expo-audio-android] MetadataInjectingPlayer.kt updated successfully.');
+  }
+}
+
 // ── 3. Patch iOS MediaController.swift ────────────────────────────────────────
 if (fs.existsSync(iosMediaControllerPath)) {
   let mediaController = fs.readFileSync(iosMediaControllerPath, 'utf8');
@@ -799,65 +997,28 @@ if (fs.existsSync(iosMediaControllerPath)) {
     );
   }
 
-  // 3b. Ajout des commandes Next / Previous et propagation des événements vers JS
-  if (!mediaController.includes('nextTrackCommand.isEnabled = true')) {
-    const playPauseTargetRegex = /remoteCommandCenter\.playCommand\.addTarget \{[\s\S]*?remoteCommandCenter\.togglePlayPauseCommand\.addTarget \{[\s\S]*?return \.success\s*\}/;
-    const newPlayPauseTarget = `disableRemoteCommands()
-
-    remoteCommandCenter.playCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-
-      player.play(at: Float(player.currentRate > 0 ? player.currentRate : 1.0))
-      player.emit(event: "onRemoteCommand", payload: ["action": "play"])
-      return .success
-    }
-
-    remoteCommandCenter.pauseCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-
-      player.ref.pause()
-      player.emit(event: "onRemoteCommand", payload: ["action": "pause"])
-      return .success
-    }
-
-    remoteCommandCenter.nextTrackCommand.isEnabled = true
-    remoteCommandCenter.nextTrackCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-      player.emit(event: "onRemoteCommand", payload: ["action": "next"])
-      return .success
-    }
-
-    remoteCommandCenter.previousTrackCommand.isEnabled = true
-    remoteCommandCenter.previousTrackCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-      player.emit(event: "onRemoteCommand", payload: ["action": "previous"])
-      return .success
-    }
-
-    remoteCommandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-
-      if player.isPlaying {
-        player.ref.pause()
-        player.emit(event: "onRemoteCommand", payload: ["action": "pause"])
-      } else {
-        player.play(at: Float(player.currentRate > 0 ? player.currentRate : 1.0))
-        player.emit(event: "onRemoteCommand", payload: ["action": "play"])
-      }
-      return .success
-    }`;
-
-    mediaController = mediaController.replace(playPauseTargetRegex, newPlayPauseTarget);
+  // 3b. Ajout de la propagation des événements onRemoteCommand vers JS (expo-audio 58 activePlayable)
+  if (mediaController.includes('activePlayable') && !mediaController.includes('(playable as? AudioPlayer)?.emit(event: "onRemoteCommand"')) {
+    mediaController = mediaController.replace(
+      /(let playTarget = remoteCommandCenter\.playCommand\.addTarget \{[\s\S]*?return \.success\s*\})/,
+      (match) => match.replace(
+        'return .success',
+        '(playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "play"])\n      return .success'
+      )
+    );
+    mediaController = mediaController.replace(
+      /(let pauseTarget = remoteCommandCenter\.pauseCommand\.addTarget \{[\s\S]*?return \.success\s*\})/,
+      (match) => match.replace(
+        'return .success',
+        '(playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "pause"])\n      return .success'
+      )
+    );
+    mediaController = mediaController.replace(
+      /(let togglePlayPauseTarget = remoteCommandCenter\.togglePlayPauseCommand\.addTarget \{[\s\S]*?return \.success\s*\})/,
+      (match) => match
+        .replace('playable.pause()', 'playable.pause()\n        (playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "pause"])')
+        .replace(/playable\.play\(([^)]+)\)/, 'playable.play($1)\n        (playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "play"])')
+    );
   }
 
   // 3c. S'assurer que disableRemoteCommands et enableRemoteCommands utilisent removeTarget(nil) et activent les commandes
@@ -877,6 +1038,32 @@ if (fs.existsSync(iosMediaControllerPath)) {
     mediaController = mediaController.replace(
       /(func setActivePlayer\(_ player: AudioPlayer\?, options: LockScreenOptions\? = nil\) \{[\s\S]*?\n  \})/,
       `$1\n\n  func clearActivePlayer(for player: AudioPlayer) {\n    performOnMain {\n      if self.activePlayer?.id == player.id {\n        self.setActivePlayerOnMain(nil)\n      }\n    }\n  }`
+    );
+  }
+
+  // 3e. Synchronisation précise de la minuterie / barre de progression iOS (seek + playbackRate + fallbacks titre)
+  if (!mediaController.includes('preferredTimescale: 1000')) {
+    mediaController = mediaController.replace(
+      `      let seekTime = CMTime(seconds: event.positionTime, preferredTimescale: 1)\n      player.ref.seek(to: seekTime)`,
+      `      let seekTime = CMTime(seconds: event.positionTime, preferredTimescale: 1000)\n      player.ref.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in\n        MediaController.shared.updateNowPlayingInfo(for: player)\n      }`
+    );
+  }
+  if (!mediaController.includes('player.ref.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in\n        MediaController.shared.updateNowPlayingInfo(for: player)\n      }\n\n      return .success')) {
+    mediaController = mediaController.replace(
+      /player\.ref\.seek\(to: seekTime, toleranceBefore: \.zero, toleranceAfter: \.zero\)\n\n(\s*return \.success)/g,
+      `player.ref.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in\n        MediaController.shared.updateNowPlayingInfo(for: player)\n      }\n\n$1`
+    );
+  }
+  if (!mediaController.includes('player.duration.isFinite && player.duration > 0')) {
+    mediaController = mediaController.replace(
+      `      info[MPMediaItemPropertyPlaybackDuration] = player.duration\n      info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentTime\n    }\n    info[MPNowPlayingInfoPropertyPlaybackRate] = player.isPlaying ? player.ref.rate : 0.0`,
+      `      if player.duration.isFinite && player.duration > 0 {\n        info[MPMediaItemPropertyPlaybackDuration] = player.duration\n      }\n      let elapsed = (player.currentTime.isFinite && player.currentTime >= 0) ? player.currentTime : 0.0\n      info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed\n    }\n    let activeRate = player.ref.rate > 0 ? player.ref.rate : Float(player.currentRate > 0 ? player.currentRate : 1.0)\n    info[MPNowPlayingInfoPropertyPlaybackRate] = player.isPlaying ? activeRate : 0.0`
+    );
+  }
+  if (!mediaController.includes('title.isEmpty ? "MAS Player" : title')) {
+    mediaController = mediaController.replace(
+      `    if let title = metadata.title {\n      info[MPMediaItemPropertyTitle] = title\n    }\n    if let artist = metadata.artist {\n      info[MPMediaItemPropertyArtist] = artist\n    }`,
+      `    if let title = metadata.title {\n      info[MPMediaItemPropertyTitle] = title.isEmpty ? "MAS Player" : title\n    } else {\n      info[MPMediaItemPropertyTitle] = "MAS Player"\n    }\n    if let artist = metadata.artist, !artist.isEmpty {\n      info[MPMediaItemPropertyArtist] = artist\n    } else if let album = metadata.albumTitle, !album.isEmpty {\n      info[MPMediaItemPropertyArtist] = album\n    } else {\n      info[MPMediaItemPropertyArtist] = "MAS Player"\n    }`
     );
   }
 
@@ -925,6 +1112,22 @@ if (fs.existsSync(iosAudioPlayerPath)) {
     );
   }
 
+  // 4e-bis. Mettre à jour NowPlaying sur transition réelle de timeControlStatus (playing/paused)
+  if (!audioPlayer.includes('ref.publisher(for: \\.timeControlStatus)')) {
+    audioPlayer = audioPlayer.replace(
+      '  private func setupPublisher() {',
+      `  private func setupPublisher() {
+    ref.publisher(for: \\.timeControlStatus)
+      .sink { [weak self] _ in
+        guard let self else { return }
+        if self.isActiveForLockScreen {
+          MediaController.shared.updateNowPlayingInfo(for: self)
+        }
+      }
+      .store(in: &cancellables)`
+    );
+  }
+
     // 4f. Throttling des événements périodiques de progression en arrière-plan (évite le Watchdog kill CPU iOS)
   if (!audioPlayer.includes('lastBackgroundStatusEmitTime')) {
     audioPlayer = audioPlayer.replace(
@@ -956,6 +1159,14 @@ if (fs.existsSync(iosAudioPlayerPath)) {
     audioPlayer = audioPlayer.replace(
       'samplingEnabled = enabled\n    updateAudioTap()',
       'samplingEnabled = enabled\n    if !enabled {\n      audioProcessor?.sampleBufferCallback = nil\n    }\n    updateAudioTap()'
+    );
+  }
+
+  // 4h. Support des boutons Next / Previous sur l'écran verrouillé iOS (LockScreenPlayable)
+  if (!audioPlayer.includes('var supportsNextTrack: Bool')) {
+    audioPlayer = audioPlayer.replace(
+      /func setActiveForLockScreen\(_ active: Bool = true, metadata: Metadata\? = nil, options: LockScreenOptions\?\) \{/,
+      `var supportsNextTrack: Bool {\n    true\n  }\n\n  var supportsPreviousTrack: Bool {\n    true\n  }\n\n  func nextTrack() {\n    self.emit(event: "onRemoteCommand", payload: ["action": "next"])\n  }\n\n  func previousTrack() {\n    self.emit(event: "onRemoteCommand", payload: ["action": "previous"])\n  }\n\n  func setActiveForLockScreen(_ active: Bool = true, metadata: Metadata? = nil, options: LockScreenOptions?) {`
     );
   }
 
@@ -1003,3 +1214,4 @@ if (fs.existsSync(iosAudioModulePath)) {
 }
 
 require('./patch-expo-audio-equalizer.cjs');
+require('./patch-expo-audio-volume.cjs');

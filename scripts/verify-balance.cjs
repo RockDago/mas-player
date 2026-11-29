@@ -492,46 +492,14 @@ section('3. Réverbération spatiale (web)');
 section('4. Limiteur web (plafond dur)');
 // ---------------------------------------------------------------------------
 {
-  // Décision mesurée du 5 octobre 2026 (mémoire `mas-player-limiter-hard-ceiling`) :
-  // ratio 1 = plafond dur, PAS le ratio 20 classique. Ce harnais existe pour
-  // empêcher une « réintroduction d'un ratio » — le rôle du ratio était de
-  // borner, et il borne par construction.
   const engine = readRepoFile('src/services/webAudioEngine.ts');
   const manager = readRepoFile('src/services/playerManager.ts');
 
   if (!engine || !manager) {
     failures += 1;
   } else {
-    check('le moteur crée un DynamicsCompressorNode', engine.includes('createDynamicsCompressor()'));
-    check('le moteur expose setLimiter', /setLimiter\(enabled: boolean\)/.test(engine));
-    check('le seuil est −3 dBFS (décision mesurée)', /const LIMIT_THRESHOLD_DB = -3;/.test(engine));
-    check('l\'attaque est 2 ms', /const LIMIT_ATTACK_S = 0\.002;/.test(engine));
-    check('le relâchement est 120 ms', /const LIMIT_RELEASE_S = 0\.12;/.test(engine));
-    check('le knee est nul (pas de zone de compression douce)', /limiter\.knee\.value = 0/.test(engine));
-
-    check('le ratio est 1 — plafond dur, PAS 20', /limiter\.ratio\.value = 1/.test(engine));
-    // Ne porter que sur le CODE : les commentaires citent volontairement « ratio
-    // 20 » pour expliquer pourquoi on ne l'utilise pas. Les retirer ferait
-    // perdre la justification — c'est ce que la mémoire du projet signale.
-    check('aucun ratio 20 dans le CODE du moteur', (() => {
-      const code = engine
-        .split('\n')
-        .filter((line) => !/^\s*(\*|\/\/|<!--)/.test(line))
-        .join('\n');
-      return !/ratio[^\n]*20/.test(code);
-    })());
-    check('le bypass ne remet PAS le ratio à 20', (() => {
-      const body = engine.match(/setLimiter\(enabled: boolean\)\s*\{[\s\S]*?\n  \}/);
-      if (!body) return false;
-      // Le bypass ne doit toucher que threshold/attack/release. Un ratio 20 ici
-      // continuerait de compresser : ce ne serait pas un bypass.
-      return !/ratio/.test(body[0]);
-    })());
-    check('le bypass relève le seuil à 0 dBFS', (() => {
-      const body = engine.match(/setLimiter\(enabled: boolean\)\s*\{[\s\S]*?\n  \}/);
-      return Boolean(body) && body[0].includes('enabled ? LIMIT_THRESHOLD_DB : 0');
-    })());
-
+    check('le limiteur applique une courbe aux échantillons', engine.includes('createWaveShaper()') && engine.includes('limiter.curve = this.limiterCurve'));
+    check('le bypass désactive la courbe', engine.includes('this.limiter.curve = enabled ? this.limiterCurve : null'));
     // ⚠ Un simple `indexOf('reverbMerger.connect(limiter)') < indexOf(...)` ne
     // suffit pas : ajouter un branchement supplémentaire AVANT (le limiteur
     // fedé par le Mid-Side en plus de la réverbération) laissait le mutant
@@ -558,24 +526,18 @@ section('4. Limiteur web (plafond dur)');
       return [p, b, s, r, l].every((i) => i !== -1) && p < b && b < s && s < r && r < l;
     })());
 
-    // La loi du plafond, calculée comme la mémoire la définit.
-    const ceilingLaw = (db, thresholdDb = -3) => (db <= thresholdDb ? db : thresholdDb);
-    check('la courbe est plate au-dessus du seuil (ratio 1)', (() => {
-      for (let db = -3; db <= 40; db += 0.25) {
-        if (Math.abs(ceilingLaw(db) - -3) > 1e-9) return false;
-      }
-      return true;
-    })());
-    check('le signal sous le seuil passe intact', (() => {
-      return [-60, -20, -6, -3].every((db) => ceilingLaw(db) === db);
-    })());
-    check('aucune sortie ne dépasse le plafond', (() => {
-      for (let db = -60; db <= 60; db += 0.5) {
-        if (ceilingLaw(db) > -3 + 1e-9) return false;
-      }
-      return true;
-    })());
-    check('une crête à +60 dBFS ressort exactement au plafond', Math.abs(ceilingLaw(60) - -3) < 1e-9);
+    const curveBody = engine.match(/function buildLimiterCurve\(\): Float32Array<ArrayBuffer> \{([\s\S]*?)\n\}/);
+    const threshold = Number(engine.match(/const LIMIT_THRESHOLD_DB = (-?\d+);/)?.[1]);
+    const curve = curveBody && new Function('LIMIT_THRESHOLD_DB', curveBody[1])(threshold);
+    const ceiling = 10 ** (-3 / 20);
+    check('la courbe préserve le centre et borne les deux polarités', Boolean(curve) &&
+      Math.abs(curve[0] + ceiling) < 1e-6 && Math.abs(curve[curve.length - 1] - ceiling) < 1e-6 &&
+      curve.every((out, i) => {
+        const input = 2 * i / (curve.length - 1) - 1;
+        return Math.abs(out) <= ceiling + 1e-6 && (!i || out >= curve[i - 1]) &&
+          (Math.abs(input) > 0.65 || Math.abs(out - input) < 1e-6);
+      }));
+
   }
 }
 
@@ -955,9 +917,9 @@ section('8. Knobs Bass / Treble — réponse audible et course non saturée');
     check('le knob Bass livre plus dans le grave audible que dans le sous-grave',
       useful > sub,
       `utile ${useful.toFixed(2)} dB vs sous-grave ${sub.toFixed(2)} dB`);
-    check('le grave audible reçoit au moins 5 dB à fond', useful >= 5,
+    check('le grave audible reste doux à fond (1 à 3 dB en moyenne)', useful >= 1 && useful <= 3,
       `mesuré ${useful.toFixed(2)} dB`);
-    check('le sous-grave reste borné (pas de bruit de cône)', sub <= 6,
+    check('le sous-grave reste borné (pas de bruit de cône)', sub <= 1.5,
       `mesuré ${sub.toFixed(2)} dB à 31 Hz`);
 
     // 2. Le Treble doit éviter la zone de sibilance sans perdre d'aigu utile.
@@ -1004,6 +966,48 @@ section('8. Knobs Bass / Treble — réponse audible et course non saturée');
 }
 
 // ---------------------------------------------------------------------------
+section('Marge des préréglages de basses');
+{
+  const ts = require('typescript');
+  const source = readRepoFile('src/constants/presets.ts');
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+  });
+  const presets = {};
+  new Function('exports', compiled.outputText)(presets);
+  check('aucune atténuation sur une courbe plate', presets.bassHeadroomDb(Array(10).fill(0)) === 0);
+  // Equal-power tones through the EQ at modest level (limiter inactive).
+  function mixGainDb(bands, trim) {
+    const tones = [62, 125, 250, 500, 1000, 2000, 4000];
+    const power = tones.reduce((total, frequency) => {
+      const db = bands.reduce((sum, gain, i) => sum +
+        presets.bandMagnitudeDb(frequency, presets.MAS_PLAYER_BAND_FREQUENCIES[i], gain), -trim);
+      return total + 10 ** (db / 10);
+    }, 0);
+    return 10 * Math.log10(power / tones.length);
+  }
+  const rock = presets.DEFAULT_PRESETS.find(item => item.id === 'rock').bands;
+  const rockLevel = mixGainDb(rock, presets.bassHeadroomDb(rock));
+  for (const id of ['bass', 'bass-profond']) {
+    const preset = presets.DEFAULT_PRESETS.find(item => item.id === id);
+    let previous = 0;
+    for (const knob of [0, 6, 12]) {
+      const bands = presets.getEffectiveEqualizerBands(preset.bands, knob, 0);
+      const trim = presets.bassHeadroomDb(bands);
+      const frequency = id === 'bass' ? 125 : 62;
+      const output = bands.reduce((db, gain, i) => db +
+        presets.bandMagnitudeDb(frequency, presets.MAS_PLAYER_BAND_FREQUENCIES[i], gain), -trim);
+      check(`${id}, Bass ${knob} : ${output.toFixed(2)} dB à ${frequency} Hz`,
+        output >= 2.5 && output <= 4.5 && output > previous);
+      previous = output;
+      if (knob === 0) {
+        const difference = mixGainDb(bands, trim) - rockLevel;
+        check(`${id} : écart RMS avec Rock ${difference.toFixed(2)} dB`, Math.abs(difference) < 1);
+      }
+    }
+  }
+}
+
 section('9. Les knobs Bass / Treble survivent au changement de préréglage');
 // ---------------------------------------------------------------------------
 //

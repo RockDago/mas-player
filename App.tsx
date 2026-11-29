@@ -18,6 +18,7 @@ import {
   Alert,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { LinearGradient } from 'expo-linear-gradient';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import {
@@ -37,8 +38,7 @@ import {
   LastPlaybackSession,
 } from './src/services/storageService';
 import { EqualizerView } from './src/components/EqualizerView';
-import { NeonWaveVisualizer } from './src/components/NeonWaveVisualizer';
-import { VinylVisualizer } from './src/components/VinylVisualizer';
+import { OrbVisualizer } from './src/components/OrbVisualizer';
 import { ProgressBar } from './src/components/ProgressBar';
 import { TrackListModal } from './src/components/TrackListModal';
 import { LibraryView } from './src/components/LibraryView';
@@ -53,6 +53,7 @@ import { fetchAlbumArtForTrack } from './src/services/albumArtService';
 import { resolveTrackUri, deletePersistedAudioFile } from './src/utils/audioStorage';
 import { mergeTracks } from './src/utils/trackMerge';
 import { restoreWebAudioBlobs } from './src/services/webAudioStorage';
+import { useResponsive } from './src/hooks/useResponsive';
 import { requestAndroidStoragePermission, pickAudioFiles } from './src/services/filePickerService';
 import { enrichTracksWithDuration } from './src/services/audioDurationService';
 import { useAutoFade } from './src/hooks/useAutoFade';
@@ -94,9 +95,20 @@ if (Platform.OS === 'web' && typeof document !== 'undefined') {
 }
 
 function MainApp() {
-  const { width: screenWidth, height: screenHeight } = useWindowDimensions();
-  const isShortScreen = screenHeight < 740;
-  const isExtraShort = screenHeight < 660;
+  const {
+    width: screenWidth,
+    height: screenHeight,
+    isMobile,
+    isTablet,
+    isSmallMobile,
+    isShortScreen,
+    isExtraShort,
+    horizontalPadding,
+    contentMaxWidth,
+    modalMaxWidth,
+    scaleFont,
+    scaleSize,
+  } = useResponsive();
   // Marge réellement mesurée (encoche, barre d'état, barre de navigation).
   // Remplace `StatusBar.currentHeight`, qui est une constante d'appareil et non
   // une mesure — voir src/theme/insets.ts.
@@ -202,6 +214,7 @@ function MainApp() {
     toneEnabled: true,
     limitEnabled: true,
   });
+  const [systemVolume, setSystemVolume] = useState<number | null>(null);
 
   // Verrou d'hydratation : empêche d'écraser les réglages sauvegardés par des valeurs
   // par défaut à 0 lors du premier rendu React au démarrage
@@ -254,9 +267,9 @@ hasTrackRef.current = hasTrack;
 
   // Sync volume and playback tempo with audio player
   useEffect(() => {
-    playerManager.setVolume(dsp.volume ?? 100);
+    playerManager.setVolume(systemVolume !== null ? 100 : (dsp.volume ?? 100));
     playerManager.setPlaybackRate(dsp.tempoEnabled ? (dsp.tempo ?? 1.0) : 1.0);
-  }, [dsp.volume, dsp.tempo, dsp.tempoEnabled]);
+  }, [dsp.volume, dsp.tempo, dsp.tempoEnabled, systemVolume]);
 
   // Pousse l'egaliseur vers le moteur natif.
   //
@@ -369,8 +382,14 @@ hasTrackRef.current = hasTrack;
         playerManager.updateSettings(savedSettings);
       }
       if (savedDsp) {
-        setDsp(savedDsp);
-        dspRef.current = savedDsp;
+        const liveSystemVol = playerManager.getSystemVolume();
+        const mergedDsp = liveSystemVol !== null ? { ...savedDsp, volume: liveSystemVol } : savedDsp;
+        const bassPreset = (mergedDsp.presetId === 'bass' || mergedDsp.presetId === 'bass-profond')
+          ? DEFAULT_PRESETS.find(preset => preset.id === mergedDsp.presetId)
+          : undefined;
+        const restoredDsp = bassPreset ? { ...mergedDsp, bands: [...bassPreset.bands] } : mergedDsp;
+        setDsp(restoredDsp);
+        dspRef.current = restoredDsp;
       }
       if (savedCustomPresets && savedCustomPresets.length > 0) {
         setCustomPresets(savedCustomPresets);
@@ -909,14 +928,9 @@ hasTrackRef.current = hasTrack;
   };
 
   /**
-   * Volume système iOS (boutons de l'appareil).
-   *
-   * Reste `null` partout où il est illisible — c'est-à-dire partout sauf iOS
-   * natif : aucun navigateur n'expose le volume du système. Dans ce cas le knob
-   * redevient une attestation app-locale et l'interface le dit, plutôt que de
-   * laisser croire à une synchronisation qui n'existe pas.
+   * Volume système de l'appareil (Android & iOS).
+   * Reste `null` sur web où aucun navigateur n'expose le volume du système.
    */
-  const [systemVolume, setSystemVolume] = useState<number | null>(null);
 
   useEffect(() => {
     const unsubscribe = playerManager.subscribeSystemVolume((vol) => {
@@ -1017,6 +1031,7 @@ hasTrackRef.current = hasTrack;
     setDsp((prev) => ({
       ...prev,
       presetId: preset.id,
+      stereoExpansion: preset.stereoExpansion ?? prev.stereoExpansion,
       preamp: preset.preamp ?? 0,
       bands: [...preset.bands],
     }));
@@ -1051,7 +1066,7 @@ hasTrackRef.current = hasTrack;
     setCustomPresets(updated);
     await storageService.saveCustomPresets(updated);
     if (dsp.presetId === presetId) {
-      setDsp((prev) => ({ ...prev, presetId: 'flat' }));
+      setDsp((prev) => ({ ...prev, presetId: 'custom' }));
     }
   };
 
@@ -1411,17 +1426,6 @@ hasTrackRef.current = hasTrack;
     else setRepeatMode('off');
   };
 
-  const handleCycleVisualizerStyle = () => {
-    try {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    } catch {}
-    const order: Array<AppSettings['visualizerStyle']> = ['bars', 'wave', 'vinyl'];
-    const currentStyle = appSettings.visualizerStyle || 'bars';
-    const currentIdx = order.indexOf(currentStyle);
-    const nextStyle = order[(currentIdx + 1) % order.length];
-    void handleUpdateSettings({ visualizerStyle: nextStyle });
-  };
-
   // Filtered tracks for search
   const filteredTracks = tracks.filter(
     (t) =>
@@ -1442,7 +1446,10 @@ hasTrackRef.current = hasTrack;
       />
 
       <SafeAreaView
-        style={styles.safeContainer}
+        style={[
+          styles.safeContainer,
+          { maxWidth: isMobile ? '100%' : contentMaxWidth },
+        ]}
         edges={Platform.OS === 'ios' ? ['top', 'bottom', 'left', 'right'] : ['left', 'right']}
       >
         <View style={styles.appContainer}>
@@ -1458,11 +1465,12 @@ hasTrackRef.current = hasTrack;
               bounces={false}
               scrollEnabled={screenHeight < 620}
             >
-              {/* Top Bar on Player Screen: Left Queue Drawer, Center Visualizer Switch Badge & Right Switch Button */}
+              {/* Top Bar on Player Screen: Down Chevron (Library) & 3-Dots (Menu) */}
               <View
                 style={[
                   styles.topPlayerBar,
                   {
+                    paddingHorizontal: horizontalPadding,
                     paddingTop:
                       Platform.OS === 'android'
                         ? insetPadding(insets, 'top', 4)
@@ -1473,168 +1481,133 @@ hasTrackRef.current = hasTrack;
                 ]}
               >
                 <TouchableOpacity
-                  onPress={() => setIsQueueDrawerVisible(true)}
-                  style={styles.topPlayerIconBtn}
-                  activeOpacity={0.7}
-                >
-                  <MaterialCommunityIcons name="clock-outline" size={22} color="#FFFFFF" />
-                  {queue.length > 0 && (
-                    <View style={styles.queueBadge}>
-                      <Text style={styles.queueBadgeText}>{queue.length}</Text>
-                    </View>
-                  )}
-                </TouchableOpacity>
-
-                {/* Badge interactif au centre affichant et alternant le style actif */}
-                <TouchableOpacity
-                  onPress={handleCycleVisualizerStyle}
-                  style={styles.topVisualizerBadge}
+                  onPress={() => setCurrentTab('library')}
+                  style={styles.topCircleBtn}
                   activeOpacity={0.75}
                 >
-                  <MaterialCommunityIcons
-                    name={
-                      appSettings.visualizerStyle === 'vinyl'
-                        ? 'disc'
-                        : appSettings.visualizerStyle === 'wave'
-                        ? 'sine-wave'
-                        : 'chart-bar'
-                    }
-                    size={14}
-                    color="#FFFFFF"
-                  />
-                  <Text style={styles.topVisualizerBadgeText}>
-                    {appSettings.visualizerStyle === 'vinyl'
-                      ? getTranslation(appSettings.language, 'visuVinyl')
-                      : appSettings.visualizerStyle === 'wave'
-                      ? getTranslation(appSettings.language, 'visuWave')
-                      : getTranslation(appSettings.language, 'visuBars')}
-                  </Text>
+                  <Ionicons name="chevron-down" size={20} color="#E5E7EB" />
                 </TouchableOpacity>
 
-                {/* Bouton de bascule rapide à droite */}
                 <TouchableOpacity
-                  onPress={handleCycleVisualizerStyle}
-                  style={styles.topPlayerIconBtn}
-                  activeOpacity={0.7}
+                  onPress={() => (hasTrack ? openTrackAction(currentTrack) : setIsSettingsVisible(true))}
+                  style={styles.topCircleBtn}
+                  activeOpacity={0.75}
                 >
-                  <MaterialCommunityIcons name="swap-horizontal" size={22} color="#FFFFFF" />
+                  <MaterialCommunityIcons name="dots-vertical" size={20} color="#E5E7EB" />
                 </TouchableOpacity>
               </View>
 
-              {/* Main Visualizer Area: Supporte Barres EQ, Onde Fluide et Disque Vinyle animé */}
-              <TouchableOpacity
-                activeOpacity={0.95}
-                onPress={handleCycleVisualizerStyle}
+              {/* Main Visualizer Area: Procedural Fire V8 */}
+              <View
                 style={[
                   styles.centerStage,
                   {
-                    minHeight: isExtraShort ? 130 : isShortScreen ? 160 : 210,
+                    minHeight: isExtraShort ? 165 : isShortScreen ? 205 : 260,
                   },
                 ]}
               >
-                {appSettings.visualizerStyle === 'vinyl' ? (
-                  <VinylVisualizer
-                    track={hasTrack ? currentTrack : null}
-                    isPlaying={hasTrack && isPlaying}
-                    hasTrack={hasTrack}
-                    onPress={handleCycleVisualizerStyle}
-                  />
-                ) : (
-                  <NeonWaveVisualizer
-                    mode={appSettings.visualizerStyle === 'wave' ? 'wave' : 'bars'}
-                    isActive={hasTrack && isPlaying}
-                    hasTrack={hasTrack}
-                    spectrumReactive={appSettings.spectrumReactive}
-                  />
-                )}
-              </TouchableOpacity>
+                <OrbVisualizer
+                  track={hasTrack ? currentTrack : null}
+                  isActive={hasTrack && isPlaying}
+                  hasTrack={hasTrack}
+                  spectrumReactive={appSettings.spectrumReactive}
+                />
+              </View>
 
-              {/* Like / Dislike + 3-Dots Row matching latest user screenshot */}
+              {/* Track Info Card with Left Orange Accent & Action Buttons */}
               <View
                 style={[
-                  styles.ratingActionsRow,
-                  { marginBottom: isShortScreen ? 4 : 10 },
+                  styles.trackInfoCard,
+                  {
+                    marginHorizontal: horizontalPadding,
+                    marginBottom: isShortScreen ? 8 : 12,
+                  },
                 ]}
               >
-                <View style={[styles.thumbsPill, !hasTrack && { opacity: 0.35 }]}>
+                <View style={styles.trackAccentBar} />
+
+                <View style={styles.trackCardMeta}>
+                  <Text numberOfLines={1} style={[styles.trackTitleText, { fontSize: scaleFont(16) }]}>
+                    {hasTrack ? currentTrack.title : getTranslation(appSettings.language, 'noTrack')}
+                  </Text>
+                  <Text numberOfLines={1} style={[styles.trackSubtitleText, { fontSize: scaleFont(12.5) }]}>
+                    {hasTrack
+                      ? `${currentTrack.artist}${currentTrack.album ? ` • ${currentTrack.album}` : ''}`
+                      : getTranslation(appSettings.language, 'noTrackSub')}
+                  </Text>
+                  {hasTrack && (
+                    <View style={styles.specsBadge}>
+                      <Text style={styles.specsBadgeText}>
+                        {[
+                          currentTrack.format || 'AUDIO',
+                          currentTrack.sampleRate || '44.1 kHz',
+                          currentTrack.bitrate || '320 kbps',
+                        ].join(' • ')}
+                      </Text>
+                    </View>
+                  )}
+                </View>
+
+                <View style={[styles.trackCardActions, !hasTrack && { opacity: 0.35 }]}>
                   <TouchableOpacity
-                    style={styles.thumbBtn}
+                    style={styles.cardActionCircle}
                     onPress={() => handleToggleFavorite(currentTrack)}
                     disabled={!hasTrack}
                     activeOpacity={0.7}
                   >
                     <Ionicons
                       name={currentTrack.isFavorite ? 'thumbs-up' : 'thumbs-up-outline'}
-                      size={18}
-                      color={hasTrack ? (currentTrack.isFavorite ? '#FFFFFF' : '#D1D5DB') : '#64748B'}
+                      size={16}
+                      color={currentTrack.isFavorite ? '#FFFFFF' : '#D1D5DB'}
                     />
                   </TouchableOpacity>
 
-                  <View style={styles.thumbsDivider} />
-
                   <TouchableOpacity
-                    style={styles.thumbBtn}
+                    style={styles.cardActionCircle}
                     onPress={handleNextTrack}
                     disabled={!hasTrack}
                     activeOpacity={0.7}
                   >
-                    <Ionicons name="thumbs-down-outline" size={18} color={hasTrack ? '#D1D5DB' : '#64748B'} />
+                    <Ionicons name="thumbs-down-outline" size={16} color="#D1D5DB" />
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.cardActionCircle}
+                    onPress={() => openTrackAction(currentTrack)}
+                    disabled={!hasTrack}
+                    activeOpacity={0.7}
+                  >
+                    <MaterialCommunityIcons name="playlist-plus" size={17} color="#D1D5DB" />
                   </TouchableOpacity>
                 </View>
-
-                {/* 3-Dots Menu Button */}
-                <TouchableOpacity
-                  style={[styles.songMoreBtn, !hasTrack && { opacity: 0.35 }]}
-                  onPress={() => openTrackAction(currentTrack)}
-                  disabled={!hasTrack}
-                  activeOpacity={0.7}
-                >
-                  <MaterialCommunityIcons name="dots-vertical" size={22} color={hasTrack ? '#FFFFFF' : '#64748B'} />
-                </TouchableOpacity>
               </View>
 
-              {/* Metadata Badges: Title in dark rounded pill, Artist in subtitle */}
-              <View
-                style={[
-                  styles.metaSection,
-                  { marginBottom: isShortScreen ? 6 : 12 },
-                ]}
-              >
-                <View style={styles.titlePill}>
-                  <Text numberOfLines={1} style={styles.trackTitleText}>
-                    {hasTrack ? currentTrack.title : getTranslation(appSettings.language, 'noTrack')}
-                  </Text>
-                </View>
-                <Text numberOfLines={1} style={styles.trackSubtitleText}>
-                  {hasTrack
-                    ? `${currentTrack.artist}${currentTrack.album ? ` - ${currentTrack.album}` : ''}`
-                    : getTranslation(appSettings.language, 'noTrackSub')}
-                </Text>
-              </View>
-
-              {/* Quick Utility Pill Buttons Row: EQ, Timer, Repeat, Shuffle */}
+              {/* Quick Utility Pill Buttons Row: EQ, Timer/Queue, Repeat, Shuffle */}
               <Animated.View
                 {...fadePanHandlers}
                 style={[
                   styles.utilityPillsRow,
-                  { marginBottom: isShortScreen ? 6 : 14 },
+                  {
+                    paddingHorizontal: horizontalPadding,
+                    marginBottom: isShortScreen ? 6 : 12,
+                  },
                   { opacity: fadeOpacity },
                 ]}
               >
-                {/* Left Utility Pills */}
                 <View style={styles.pillsSubgroup}>
                   <TouchableOpacity
                     onPress={() => setCurrentTab('equalizer')}
                     style={[
                       styles.utilityPill,
+                      dsp.enabled && styles.utilityPillActive,
                       isShortScreen && { paddingVertical: 6, paddingHorizontal: 12 },
                     ]}
                     activeOpacity={0.7}
                   >
                     <MaterialCommunityIcons
                       name="equalizer"
-                      size={isShortScreen ? 18 : 20}
-                      color={dsp.enabled ? '#FFFFFF' : '#666666'}
+                      size={isShortScreen ? 17 : 19}
+                      color={dsp.enabled ? '#FFFFFF' : '#9CA3AF'}
                     />
                   </TouchableOpacity>
 
@@ -1643,36 +1616,37 @@ hasTrackRef.current = hasTrack;
                       try {
                         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                       } catch {}
-                      setIsSleepTimerVisible(true);
+                      setIsQueueDrawerVisible(true);
                     }}
                     style={[
                       styles.utilityPill,
+                      queue.length > 0 && styles.utilityPillActive,
                       isShortScreen && { paddingVertical: 6, paddingHorizontal: 12 },
                     ]}
                     activeOpacity={0.7}
                   >
                     <Ionicons
-                      name={sleepTimerMinutes !== null ? 'time' : 'time-outline'}
-                      size={isShortScreen ? 18 : 20}
-                      color={sleepTimerMinutes !== null ? '#FFFFFF' : '#8A9AA8'}
+                      name="time-outline"
+                      size={isShortScreen ? 17 : 19}
+                      color={queue.length > 0 ? '#FFFFFF' : '#9CA3AF'}
                     />
                   </TouchableOpacity>
                 </View>
 
-                {/* Right Utility Pills */}
                 <View style={styles.pillsSubgroup}>
                   <TouchableOpacity
                     onPress={toggleRepeatMode}
                     style={[
                       styles.utilityPill,
+                      repeatMode !== 'off' && styles.utilityPillActive,
                       isShortScreen && { paddingVertical: 6, paddingHorizontal: 12 },
                     ]}
                     activeOpacity={0.7}
                   >
                     <MaterialCommunityIcons
                       name={repeatMode === 'one' ? 'repeat-once' : 'repeat'}
-                      size={isShortScreen ? 19 : 22}
-                      color={repeatMode !== 'off' ? '#FFFFFF' : '#8A9AA8'}
+                      size={isShortScreen ? 18 : 20}
+                      color={repeatMode !== 'off' ? '#FFFFFF' : '#9CA3AF'}
                     />
                   </TouchableOpacity>
 
@@ -1685,24 +1659,28 @@ hasTrackRef.current = hasTrack;
                     }}
                     style={[
                       styles.utilityPill,
+                      isShuffle && styles.utilityPillShuffleActive,
                       isShortScreen && { paddingVertical: 6, paddingHorizontal: 12 },
                     ]}
                     activeOpacity={0.7}
                   >
                     <MaterialCommunityIcons
                       name="shuffle-variant"
-                      size={isShortScreen ? 19 : 22}
-                      color={isShuffle ? '#FFFFFF' : '#8A9AA8'}
+                      size={isShortScreen ? 18 : 20}
+                      color={isShuffle ? '#E2E8F0' : '#9CA3AF'}
                     />
                   </TouchableOpacity>
                 </View>
               </Animated.View>
 
-              {/* Transport controls — tailles adaptatives selon la hauteur de l'écran */}
+              {/* Transport controls with Dual-Tone Glowing Center Play/Pause Ring */}
               <Animated.View
                 style={[
                   styles.transportRow,
-                  { marginVertical: isShortScreen ? 4 : 8 },
+                  {
+                    marginVertical: isShortScreen ? 4 : 8,
+                    gap: isSmallMobile ? 10 : isTablet ? 20 : 14,
+                  },
                   { opacity: fadeOpacity },
                 ]}
               >
@@ -1711,7 +1689,7 @@ hasTrackRef.current = hasTrack;
                   disabled={!hasTrack}
                   style={[
                     styles.smallTransportBtn,
-                    isShortScreen && { width: 32, height: 32, borderRadius: 16 },
+                    isShortScreen && { width: 34, height: 34, borderRadius: 17 },
                     !hasTrack && { opacity: 0.35 },
                   ]}
                   activeOpacity={0.7}
@@ -1729,30 +1707,42 @@ hasTrackRef.current = hasTrack;
                   ]}
                   activeOpacity={0.7}
                 >
-                  <Ionicons name="play-back" size={isShortScreen ? 20 : 24} color={hasTrack ? '#FFFFFF' : '#64748B'} />
+                  <Ionicons name="play-back" size={isShortScreen ? 18 : 22} color={hasTrack ? '#FFFFFF' : '#64748B'} />
                 </TouchableOpacity>
 
-                {/* Central Play/Pause Button - Responsive size */}
                 <TouchableOpacity
                   onPress={handlePlayPause}
                   disabled={!hasTrack}
-                  style={[
-                    styles.bigCentralPlayBtn,
-                    isShortScreen && { width: 68, height: 68, borderRadius: 34 },
-                    !hasTrack && { opacity: 0.35 },
-                  ]}
-                  activeOpacity={0.8}
+                  style={!hasTrack ? { opacity: 0.35 } : undefined}
+                  activeOpacity={0.82}
                 >
-                  {isLoading ? (
-                    <ActivityIndicator color="#FFFFFF" size="small" />
-                  ) : (
-                    <Ionicons
-                      name={isPlaying && hasTrack ? 'pause' : 'play'}
-                      size={isShortScreen ? 34 : 42}
-                      color={hasTrack ? '#FFFFFF' : '#64748B'}
-                      style={{ marginLeft: isPlaying && hasTrack ? 0 : 3 }}
-                    />
-                  )}
+                  <LinearGradient
+                    colors={['rgba(255, 255, 255, 0.95)', 'rgba(255, 255, 255, 0.55)', 'rgba(255, 255, 255, 0.95)']}
+                    start={{ x: 0, y: 0.5 }}
+                    end={{ x: 1, y: 0.5 }}
+                    style={[
+                      styles.bigPlayRing,
+                      isShortScreen && { width: 66, height: 66, borderRadius: 33 },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.bigCentralPlayBtn,
+                        isShortScreen && { width: 62, height: 62, borderRadius: 31 },
+                      ]}
+                    >
+                      {isLoading ? (
+                        <ActivityIndicator color="#FFFFFF" size="small" />
+                      ) : (
+                        <Ionicons
+                          name={isPlaying && hasTrack ? 'pause' : 'play'}
+                          size={isShortScreen ? 30 : 36}
+                          color={hasTrack ? '#FFFFFF' : '#64748B'}
+                          style={{ marginLeft: isPlaying && hasTrack ? 0 : 3 }}
+                        />
+                      )}
+                    </View>
+                  </LinearGradient>
                 </TouchableOpacity>
 
                 <TouchableOpacity
@@ -1765,7 +1755,7 @@ hasTrackRef.current = hasTrack;
                   ]}
                   activeOpacity={0.7}
                 >
-                  <Ionicons name="play-forward" size={isShortScreen ? 20 : 24} color={hasTrack ? '#FFFFFF' : '#64748B'} />
+                  <Ionicons name="play-forward" size={isShortScreen ? 18 : 22} color={hasTrack ? '#FFFFFF' : '#64748B'} />
                 </TouchableOpacity>
 
                 <TouchableOpacity
@@ -1773,7 +1763,7 @@ hasTrackRef.current = hasTrack;
                   disabled={!hasTrack}
                   style={[
                     styles.smallTransportBtn,
-                    isShortScreen && { width: 32, height: 32, borderRadius: 16 },
+                    isShortScreen && { width: 34, height: 34, borderRadius: 17 },
                     !hasTrack && { opacity: 0.35 },
                   ]}
                   activeOpacity={0.7}
@@ -1796,6 +1786,7 @@ hasTrackRef.current = hasTrack;
                   style={[
                     styles.timeSpecsRow,
                     {
+                      paddingHorizontal: horizontalPadding,
                       marginTop: isShortScreen ? 4 : 8,
                       marginBottom: isShortScreen ? 4 : 10,
                     },
@@ -1951,11 +1942,11 @@ hasTrackRef.current = hasTrack;
               activeOpacity={0.7}
             >
               <MaterialCommunityIcons
-                name="view-grid"
-                size={isShortScreen ? 24 : 28}
-                color={currentTab === 'library' ? '#FFFFFF' : 'rgba(255, 255, 255, 0.45)'}
-                style={currentTab === 'library' ? styles.bulbGlowIcon : undefined}
+                name="view-grid-outline"
+                size={isShortScreen ? 22 : 24}
+                color={currentTab === 'player' || currentTab === 'library' ? '#FFFFFF' : 'rgba(255, 255, 255, 0.45)'}
               />
+              {(currentTab === 'player' || currentTab === 'library') && <View style={styles.dockActiveBar} />}
             </TouchableOpacity>
 
             {/* 2. Equalizer Graph Icon */}
@@ -1971,10 +1962,10 @@ hasTrackRef.current = hasTrack;
             >
               <MaterialCommunityIcons
                 name="chart-bar"
-                size={isShortScreen ? 24 : 28}
+                size={isShortScreen ? 22 : 24}
                 color={currentTab === 'equalizer' ? '#FFFFFF' : 'rgba(255, 255, 255, 0.45)'}
-                style={currentTab === 'equalizer' ? styles.bulbGlowIcon : undefined}
               />
+              {currentTab === 'equalizer' && <View style={styles.dockActiveBar} />}
             </TouchableOpacity>
 
             {/* 3. Search Icon (Recherche de son) */}
@@ -2453,9 +2444,8 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: 'transparent',
     width: '100%',
-    maxWidth: 520, // Responsive clamp on large desktop / tablet screens
     height: '100%',
-    alignSelf: 'stretch',
+    alignSelf: 'center',
     position: 'relative',
     zIndex: 10,
     elevation: 10,
@@ -2554,6 +2544,73 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: '600',
     letterSpacing: 0.3,
+  },
+  topCircleBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.1)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  trackInfoCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(18, 16, 18, 0.86)',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+  },
+  trackAccentBar: {
+    width: 3,
+    alignSelf: 'stretch',
+    borderRadius: 2,
+    backgroundColor: '#FFFFFF',
+    marginRight: 12,
+    shadowColor: '#FFFFFF',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.75,
+    shadowRadius: 5,
+  },
+  trackCardMeta: {
+    flex: 1,
+    justifyContent: 'center',
+    marginRight: 8,
+  },
+  specsBadge: {
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(255, 255, 255, 0.07)',
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    marginTop: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.06)',
+  },
+  specsBadgeText: {
+    color: 'rgba(255, 255, 255, 0.65)',
+    fontSize: 10.5,
+    fontWeight: '600',
+    letterSpacing: 0.3,
+  },
+  trackCardActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  cardActionCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   ratingActionsRow: {
     flexDirection: 'row',
@@ -2668,14 +2725,22 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   utilityPill: {
-    backgroundColor: '#14171C',
-    paddingVertical: 8,
-    paddingHorizontal: 16,
-    borderRadius: 20,
+    backgroundColor: 'rgba(22, 22, 26, 0.88)',
+    paddingVertical: 7,
+    paddingHorizontal: 14,
+    borderRadius: 10,
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#1D2128',
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  utilityPillActive: {
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+  },
+  utilityPillShuffleActive: {
+    backgroundColor: 'rgba(56, 98, 130, 0.38)',
+    borderColor: 'rgba(120, 175, 220, 0.35)',
   },
   // `waveformContainer`, `waveBarsRow`, `waveBarTouchZone`, `waveBar` et
   // `transportOverlayRow` ont disparu : la barre vit dans `ProgressBar`, et les
@@ -2708,20 +2773,26 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     borderColor: '#1A1E24',
   },
-  bigCentralPlayBtn: {
-    width: 82,
-    height: 82,
-    borderRadius: 41,
-    backgroundColor: '#000000',
+  bigPlayRing: {
+    width: 74,
+    height: 74,
+    borderRadius: 37,
     justifyContent: 'center',
     alignItems: 'center',
-    borderWidth: 2,
-    borderColor: '#262C36',
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.9,
-    shadowRadius: 8,
-    elevation: 8,
+    padding: 2,
+    shadowColor: '#FFFFFF',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    elevation: 10,
+  },
+  bigCentralPlayBtn: {
+    width: 70,
+    height: 70,
+    borderRadius: 35,
+    backgroundColor: '#0C0B0E',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   timeSpecsRow: {
     flexDirection: 'row',
@@ -2790,11 +2861,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    backgroundColor: '#000000',
-    marginHorizontal: 12,
+    backgroundColor: 'rgba(16, 15, 18, 0.94)',
+    marginHorizontal: 14,
     marginBottom: 8,
-    paddingVertical: 12,
-    borderRadius: 14,
+    paddingVertical: 10,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
     zIndex: 20,
     elevation: 20,
   },
@@ -2803,6 +2876,19 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     borderRadius: 10,
+    position: 'relative',
+  },
+  dockActiveBar: {
+    position: 'absolute',
+    bottom: -4,
+    width: 22,
+    height: 2.5,
+    borderRadius: 1.5,
+    backgroundColor: '#FFFFFF',
+    shadowColor: '#FFFFFF',
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.85,
+    shadowRadius: 5,
   },
   bulbGlowIcon: {
     textShadowColor: 'rgba(255, 255, 255, 0.45)',

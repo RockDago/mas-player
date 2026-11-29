@@ -6,10 +6,10 @@ import {
   Animated,
   ActivityIndicator,
   Image,
-  Dimensions,
   Platform,
 } from 'react-native';
 import { AnimeBackground } from './AnimeBackground';
+import { useResponsive } from '../hooks/useResponsive';
 
 interface AppLoadingScreenProps {
   visible: boolean;
@@ -27,6 +27,12 @@ export const AppLoadingScreen: React.FC<AppLoadingScreenProps> = ({
   statusText = 'Chargement...',
   onFinish,
 }) => {
+  const { width, isTablet, isDesktop, scaleFont } = useResponsive();
+  const logoSize = isDesktop
+    ? 160
+    : isTablet
+    ? 150
+    : Math.min(136, Math.round(width * 0.34));
   const [isDismissed, setIsDismissed] = React.useState(false);
   const fadeAnim = useRef(new Animated.Value(1)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -121,6 +127,9 @@ export const AppLoadingScreen: React.FC<AppLoadingScreenProps> = ({
           style={[
             styles.logoWrapper,
             {
+              width: logoSize,
+              height: logoSize,
+              borderRadius: logoSize / 2,
               transform: [{ scale: pulseAnim }],
             },
           ]}
@@ -134,7 +143,7 @@ export const AppLoadingScreen: React.FC<AppLoadingScreenProps> = ({
 
         {/* Titre animé */}
         <View style={styles.titleContainer}>
-          <Text style={styles.appTitle}>MAS PLAYER</Text>
+          <Text style={[styles.appTitle, { fontSize: scaleFont(24) }]}>MAS PLAYER</Text>
         </View>
 
         {/* Section Chargement : Spinner monochrome + Statut */}
@@ -147,9 +156,6 @@ export const AppLoadingScreen: React.FC<AppLoadingScreenProps> = ({
     </Animated.View>
   );
 };
-
-const { width: SCREEN_WIDTH } = Dimensions.get('window');
-const LOGO_SIZE = Math.min(136, Math.round(SCREEN_WIDTH * 0.34));
 
 const styles = StyleSheet.create({
   container: {
@@ -179,9 +185,6 @@ const styles = StyleSheet.create({
     elevation: 10,
   },
   logoWrapper: {
-    width: LOGO_SIZE,
-    height: LOGO_SIZE,
-    borderRadius: LOGO_SIZE / 2,
     overflow: 'hidden',
     backgroundColor: '#000000',
     borderWidth: 1.5,

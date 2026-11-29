@@ -200,7 +200,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
               </View>
               <View style={styles.specRow}>
                 <Text style={styles.specLabel}>Version :</Text>
-                <Text style={styles.specValue}>v{APP_VERSION} (Build 1032)</Text>
+                <Text style={styles.specValue}>v{APP_VERSION} (Build 1050)</Text>
               </View>
               <View style={styles.specRow}>
                 <Text style={styles.specLabel}>Édition :</Text>

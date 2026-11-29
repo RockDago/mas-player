@@ -20,6 +20,7 @@ import { sortTracks, filterShortTracks, LibrarySort } from '../utils/trackSort';
 import { formatTime } from '../services/audioService';
 import { useScreenInsets, insetPadding } from '../theme/insets';
 import { getTranslation, LanguageCode } from '../i18n/translations';
+import { useResponsive } from '../hooks/useResponsive';
 
 interface LibraryViewProps {
   tracks: Track[];
@@ -59,18 +60,24 @@ interface CategoryItem {
   icon: keyof typeof MaterialCommunityIcons.glyphMap;
 }
 
-const CATEGORIES: CategoryItem[] = [
-  { id: 'all_songs', translationKey: 'cat_all_songs', fallbackName: 'All Songs', icon: 'music-note' },
+const QUICK_CATEGORIES: CategoryItem[] = [
+  { id: 'all_songs', translationKey: 'cat_songs_short', fallbackName: 'Morceaux', icon: 'music-note' },
   { id: 'playlists', translationKey: 'cat_playlists', fallbackName: 'Playlists', icon: 'playlist-music' },
-  { id: 'folders', translationKey: 'cat_folders', fallbackName: 'Folders', icon: 'folder' },
-  { id: 'albums', translationKey: 'cat_albums', fallbackName: 'Albums', icon: 'disc' },
-  { id: 'artists', translationKey: 'cat_artists', fallbackName: 'Artists', icon: 'account' },
-  { id: 'album_artists', translationKey: 'cat_album_artists', fallbackName: 'Album Artists', icon: 'account-circle' },
-  { id: 'albums_by_artist', translationKey: 'cat_albums_by_artist', fallbackName: 'Albums by Artist', icon: 'disc' },
-  { id: 'genres', translationKey: 'cat_genres', fallbackName: 'Genres', icon: 'glass-cocktail' },
-  { id: 'years', translationKey: 'cat_years', fallbackName: 'Years', icon: 'calendar-month' },
-  { id: 'composers', translationKey: 'cat_composers', fallbackName: 'Composers', icon: 'account-group' },
+  { id: 'favorites', translationKey: 'cat_favorites', fallbackName: 'Favoris', icon: 'heart-outline' },
+  { id: 'folders', translationKey: 'cat_folders', fallbackName: 'Dossiers', icon: 'folder' },
 ];
+
+const GROUPED_CATEGORIES: CategoryItem[] = [
+  { id: 'albums', translationKey: 'cat_albums', fallbackName: 'Albums', icon: 'disc' },
+  { id: 'artists', translationKey: 'cat_artists', fallbackName: 'Artistes', icon: 'account' },
+  { id: 'genres', translationKey: 'cat_genres', fallbackName: 'Genres', icon: 'glass-cocktail' },
+  { id: 'album_artists', translationKey: 'cat_album_artists', fallbackName: "Artistes d'album", icon: 'account-circle' },
+  { id: 'albums_by_artist', translationKey: 'cat_albums_by_artist', fallbackName: 'Albums par artiste', icon: 'disc' },
+  { id: 'years', translationKey: 'cat_years', fallbackName: 'Années', icon: 'calendar-month' },
+  { id: 'composers', translationKey: 'cat_composers', fallbackName: 'Compositeurs', icon: 'account-group' },
+];
+
+const CATEGORIES: CategoryItem[] = [...QUICK_CATEGORIES, ...GROUPED_CATEGORIES];
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
   tracks,
@@ -99,6 +106,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const lang: LanguageCode = language || 'fr';
   const t = (key: string, fallback?: string, params?: Record<string, string | number>) =>
     getTranslation(lang, key, fallback, params);
+  const { horizontalPadding, modalMaxWidth, isTablet, isDesktop, scaleFont } = useResponsive();
 
   // Marge système mesurée (encoche / barre d'état). Remplace
   // `StatusBar.currentHeight` — voir src/theme/insets.ts.
@@ -194,6 +202,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     setActiveCategory(category.id);
     onNavigateCategory?.(category.id, null, null);
   };
+
+  // Nombre de favoris et de dossiers pour les compteurs de la grille 2x2
+  const favoriteCount = useMemo(
+    () => tracks.filter((t) => t.isFavorite).length,
+    [tracks]
+  );
+
+  const folderCount = useMemo(() => {
+    const keys = new Set<string>();
+    tracks.forEach((t) => {
+      const key =
+        t.folder && t.folder !== 'Musique iPhone'
+          ? t.folder
+          : t.album && t.album !== 'Musique iPhone'
+          ? t.album
+          : 'Dossier Musique';
+      keys.add(key);
+    });
+    return keys.size;
+  }, [tracks]);
 
   // Grouped data for albums, artists, genres, years, folders
   const groupedData = useMemo(() => {
@@ -306,11 +334,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     } else if (selectedGroupKey) {
       const found = groupedData.find((g) => g.id === selectedGroupKey);
       base = found ? found.tracks : [];
+    } else if (activeCategory === 'favorites') {
+      base = tracks.filter((t) => t.isFavorite);
     } else {
       base = tracks;
     }
     return sortTracks(filterShortTracks(base, !!ignoreShortAudio), sort);
-  }, [selectedPlaylist, selectedGroupKey, groupedData, tracks, sort, ignoreShortAudio]);
+  }, [selectedPlaylist, selectedGroupKey, groupedData, tracks, sort, ignoreShortAudio, activeCategory]);
 
   const getHeaderTitle = () => {
     if (selectedPlaylist) return selectedPlaylist.name;
@@ -364,7 +394,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           viewPosition: 0.35,
         });
       } catch {
-        const headerHeight = (selectedPlaylist || selectedGroupKey || activeCategory === 'all_songs') ? 56 : 0;
+        const headerHeight = (selectedPlaylist || selectedGroupKey || activeCategory === 'all_songs' || activeCategory === 'favorites') ? 56 : 0;
         flatListRef.current?.scrollToOffset({
           offset: Math.max(0, headerHeight + currentIndex * 66 - 60),
           animated,
@@ -389,6 +419,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         style={[
           styles.header,
           {
+            paddingHorizontal: horizontalPadding,
             paddingTop:
               Platform.OS === 'android'
                 ? insetPadding(insets, 'top', 10)
@@ -405,13 +436,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             activeOpacity={0.7}
           >
             <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
-            <Text numberOfLines={1} style={styles.headerTitle}>
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.headerTitle,
+                {
+                  maxWidth: isTablet || isDesktop ? 460 : 240,
+                  fontSize: scaleFont(22),
+                },
+              ]}
+            >
               {getHeaderTitle()}
             </Text>
           </TouchableOpacity>
         ) : (
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-            <Text style={styles.headerTitle}>MAS Player</Text>
+            <Text style={[styles.headerTitle, { fontSize: scaleFont(22) }]}>MAS Player</Text>
           </View>
         )}
 
@@ -500,44 +540,84 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
       {/* MAIN CONTENT */}
       {!activeCategory ? (
-        /* Root Categories List matching Screenshot 1 */
+        /* Root Library Layout: Section Title + 2x2 Quick Grid + Grouped Categories Card */
         <ScrollView
           style={styles.categoryScroll}
-          contentContainerStyle={styles.categoryContent}
+          contentContainerStyle={[styles.categoryContent, { paddingHorizontal: horizontalPadding }]}
           showsVerticalScrollIndicator={false}
         >
-          {CATEGORIES.map((cat) => (
-            <TouchableOpacity
-              key={cat.id}
-              style={styles.categoryRow}
-              onPress={() => handleCategoryPress(cat)}
-              activeOpacity={0.75}
-            >
-              {/* Circular Anime Badge with White Glowing Icon */}
-              <View style={styles.iconCircleBadge}>
-                <MaterialCommunityIcons name={cat.icon} size={24} color="#FFFFFF" />
-              </View>
+          {/* Section Title: Bibliothèque musicale */}
+          <View style={styles.librarySectionHeader}>
+            <MaterialCommunityIcons name="music-note" size={24} color="#FFFFFF" />
+            <Text style={[styles.librarySectionTitle, { fontSize: scaleFont(19) }]}>
+              {t('cat_lib_title', 'Bibliothèque musicale')}
+            </Text>
+          </View>
 
-              {/* Category Name */}
-              <View style={{ flex: 1, marginLeft: 20 }}>
-                <Text style={styles.categoryNameText}>
-                  {t(cat.translationKey, cat.fallbackName)}
-                </Text>
-                {cat.id === 'playlists' && (
-                  <Text style={styles.categoryCountSub}>
-                    {t('playlistsCount', `${playlists.length} playlists`, { count: playlists.length })}
-                  </Text>
-                )}
-                {cat.id === 'all_songs' && (
-                  <Text style={styles.categoryCountSub}>
-                    {t('totalTracksCount', `${tracks.length} tracks`, { count: tracks.length })}
-                  </Text>
-                )}
-              </View>
+          {/* 2x2 Quick Access Grid */}
+          <View style={styles.quickGrid}>
+            {[QUICK_CATEGORIES.slice(0, 2), QUICK_CATEGORIES.slice(2, 4)].map((row, rowIdx) => (
+              <View key={rowIdx} style={styles.quickGridRow}>
+                {row.map((cat) => {
+                  let subtitle = '';
+                  if (cat.id === 'all_songs') {
+                    subtitle = t('tracksCountShort', `${tracks.length} morceau(x)`, { count: tracks.length });
+                  } else if (cat.id === 'playlists') {
+                    subtitle = t('playlistsCountShort', `${playlists.length} playlist(s)`, { count: playlists.length });
+                  } else if (cat.id === 'favorites') {
+                    subtitle = t('tracksCountShort', `${favoriteCount} morceau(x)`, { count: favoriteCount });
+                  } else if (cat.id === 'folders') {
+                    subtitle = t('foldersCountShort', `${folderCount} dossier(s)`, { count: folderCount });
+                  }
 
-              <Ionicons name="chevron-forward" size={18} color="#52525B" />
-            </TouchableOpacity>
-          ))}
+                  return (
+                    <TouchableOpacity
+                      key={cat.id}
+                      style={styles.quickCard}
+                      onPress={() => handleCategoryPress(cat)}
+                      activeOpacity={0.75}
+                    >
+                      <View style={styles.iconCircleBadgeSmall}>
+                        <MaterialCommunityIcons name={cat.icon} size={20} color="#FFFFFF" />
+                      </View>
+                      <View style={styles.quickCardTextBox}>
+                        <Text style={styles.quickCardTitle} numberOfLines={1}>
+                          {t(cat.translationKey, cat.fallbackName)}
+                        </Text>
+                        <Text style={styles.quickCardSub} numberOfLines={1}>
+                          {subtitle}
+                        </Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={16} color="#D4D4D8" />
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            ))}
+          </View>
+
+          {/* Grouped Categories Card */}
+          <View style={styles.groupedListCard}>
+            {GROUPED_CATEGORIES.map((cat, idx) => (
+              <React.Fragment key={cat.id}>
+                <TouchableOpacity
+                  style={styles.groupedListRow}
+                  onPress={() => handleCategoryPress(cat)}
+                  activeOpacity={0.75}
+                >
+                  <View style={styles.iconCircleBadgeSmall}>
+                    <MaterialCommunityIcons name={cat.icon} size={20} color="#FFFFFF" />
+                  </View>
+                  <Text style={styles.groupedListRowText} numberOfLines={1}>
+                    {t(cat.translationKey, cat.fallbackName)}
+                  </Text>
+                  <Ionicons name="chevron-forward" size={16} color="#D4D4D8" />
+                </TouchableOpacity>
+                {idx < GROUPED_CATEGORIES.length - 1 && <View style={styles.groupedListDivider} />}
+              </React.Fragment>
+            ))}
+          </View>
+
           <View style={{ height: bottomSpacer }} />
         </ScrollView>
       ) : activeCategory === 'playlists' && !selectedPlaylist ? (
@@ -887,7 +967,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           showsVerticalScrollIndicator={false}
           initialScrollIndex={currentIndex >= 0 && currentIndex < displayTracks.length ? currentIndex : undefined}
           onScrollToIndexFailed={(info) => {
-            const headerHeight = (selectedPlaylist || selectedGroupKey || activeCategory === 'all_songs') ? 56 : 0;
+            const headerHeight = (selectedPlaylist || selectedGroupKey || activeCategory === 'all_songs' || activeCategory === 'favorites') ? 56 : 0;
             flatListRef.current?.scrollToOffset({
               offset: Math.max(0, headerHeight + info.index * 66 - 60),
               animated: false,
@@ -903,7 +983,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             }, 100);
           }}
           getItemLayout={(data, index) => {
-            const headerHeight = (selectedPlaylist || selectedGroupKey || activeCategory === 'all_songs') ? 56 : 0;
+            const headerHeight = (selectedPlaylist || selectedGroupKey || activeCategory === 'all_songs' || activeCategory === 'favorites') ? 56 : 0;
             return {
               length: 66,
               offset: headerHeight + 66 * index,
@@ -911,7 +991,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             };
           }}
           ListHeaderComponent={
-            (selectedPlaylist || selectedGroupKey || activeCategory === 'all_songs') ? (
+            (selectedPlaylist || selectedGroupKey || activeCategory === 'all_songs' || activeCategory === 'favorites') ? (
               <View style={styles.groupDetailHeaderBar}>
                 <TouchableOpacity
                   style={styles.groupPlayAllBtn}
@@ -1013,7 +1093,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   </TouchableOpacity>
                 )}
               </View>
-            ) : null
+            ) : undefined
           }
           renderItem={({ item }) => {
             const isPlayingThis = item.id === currentTrack.id;
@@ -1160,7 +1240,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           onPress={() => setFolderMenuTarget(null)}
         >
           <TouchableOpacity
-            style={styles.folderModalCard}
+            style={[styles.folderModalCard, { maxWidth: modalMaxWidth }]}
             activeOpacity={1}
             onPress={(e) => e.stopPropagation()}
           >
@@ -1387,7 +1467,90 @@ const styles = StyleSheet.create({
   },
   categoryContent: {
     paddingHorizontal: 20,
-    paddingTop: 8,
+    paddingTop: 4,
+  },
+  librarySectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 16,
+  },
+  librarySectionTitle: {
+    fontSize: 19,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    letterSpacing: -0.2,
+  },
+  quickGrid: {
+    gap: 10,
+    marginBottom: 16,
+  },
+  quickGridRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  quickCard: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(10, 12, 16, 0.58)',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    paddingVertical: 14,
+    paddingHorizontal: 12,
+  },
+  iconCircleBadgeSmall: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: 'rgba(12, 14, 20, 0.88)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.25)',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  quickCardTextBox: {
+    flex: 1,
+    marginLeft: 10,
+    marginRight: 4,
+  },
+  quickCardTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    letterSpacing: -0.1,
+  },
+  quickCardSub: {
+    fontSize: 11.5,
+    color: '#A1A1AA',
+    marginTop: 2,
+  },
+  groupedListCard: {
+    backgroundColor: 'rgba(10, 12, 16, 0.58)',
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    overflow: 'hidden',
+  },
+  groupedListRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+  },
+  groupedListRowText: {
+    flex: 1,
+    marginLeft: 16,
+    fontSize: 15.5,
+    fontWeight: '600',
+    color: '#FFFFFF',
+    letterSpacing: -0.1,
+  },
+  groupedListDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255, 255, 255, 0.10)',
+    marginHorizontal: 16,
   },
   categoryRow: {
     flexDirection: 'row',

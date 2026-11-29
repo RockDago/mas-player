@@ -29,6 +29,7 @@ import { storageService } from '../services/storageService';
 import { useScreenInsets, insetPadding } from '../theme/insets';
 import { playerManager } from '../services/playerManager';
 import { LanguageCode, getTranslation } from '../i18n/translations';
+import { useResponsive } from '../hooks/useResponsive';
 
 interface EqualizerViewProps {
   dsp: DSPState;
@@ -785,7 +786,15 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
 }) => {
   const lang = language || 'fr';
   const t = (k: string, fb?: string) => getTranslation(lang, k, fb);
-  const { height: screenHeight, width: screenWidth } = useWindowDimensions();
+  const {
+    height: screenHeight,
+    width: screenWidth,
+    isTablet,
+    isDesktop,
+    contentMaxWidth,
+    modalMaxWidth,
+    scaleSize,
+  } = useResponsive();
   // Marge système mesurée (encoche / barre d'état). Remplace
   // `StatusBar.currentHeight` — voir src/theme/insets.ts.
   const insets = useScreenInsets();
@@ -990,9 +999,7 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
           description: 'Préréglage utilisateur personnalisé',
           // Ni `bass` ni `treble`, comme les préréglages d'usine : la sauvegarde
           // capture la courbe, pas la position des knobs.
-          // Épinglé à 0 comme tous les autres presets — une sauvegarde ne doit
-          // pas pouvoir réintroduire un préampli dérivé d'une curve ancienne.
-          preamp: 0,
+          preamp: dsp.preamp,
           bands: [...dsp.bands],
         };
         const updated = [newPreset, ...currentCustoms];
@@ -1014,15 +1021,17 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
   };
 
   // Generous height for faders matching MAS Player interface
-  const fadersHeight = isExtraShort ? 180 : isShortScreen ? 220 : 256;
-  const spectrumHeight = isExtraShort ? 34 : 40;
-  const knobSizeBassTreble = isExtraShort ? 66 : isShortScreen ? 74 : 84;
-  const knobSizeTab2Top = isExtraShort ? 72 : isShortScreen ? 82 : 92;
-  const knobSizeTab2Center = isExtraShort ? 60 : isShortScreen ? 70 : 80;
-  const knobSizeVolume = isExtraShort ? 94 : isShortScreen ? 108 : 120;
+  const fadersHeight = isExtraShort ? 180 : isShortScreen ? 220 : isTablet || isDesktop ? 284 : 256;
+  const spectrumHeight = isExtraShort ? 34 : isTablet || isDesktop ? 48 : 40;
+  const knobSizeBassTreble = isExtraShort ? 66 : isShortScreen ? 74 : scaleSize(84);
+  const knobSizeTab2Top = isExtraShort ? 72 : isShortScreen ? 82 : scaleSize(92);
+  const knobSizeTab2Center = isExtraShort ? 60 : isShortScreen ? 70 : scaleSize(80);
+  const knobSizeVolume = isExtraShort ? 94 : isShortScreen ? 108 : scaleSize(120);
 
   // Spectrum curve based on effective frequency response (preset bands + separate bass/treble boost)
-  const spectrumWidth = Math.min(screenWidth - 28, 440);
+  const spectrumWidth = isTablet || isDesktop
+    ? Math.min(contentMaxWidth - 48, 640)
+    : Math.min(screenWidth - 28, 440);
 
   const effectiveBands = useMemo(() => {
     return getEffectiveEqualizerBands(dsp.bands, dsp.bass, dsp.treble);
@@ -1634,7 +1643,7 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
           {/* Row 4: Large Centered Volume Rotary Knob */}
           <View style={styles.tab2VolumeArea}>
             <RotaryKnob
-              value={dsp.volume ?? systemVolume ?? 100}
+              value={systemVolume !== null ? systemVolume : (dsp.volume ?? 100)}
               min={0}
               max={100}
               step={1}
@@ -1642,8 +1651,13 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
               topIndicator
               defaultValue={100}
               readOnly={false}
-              arcColor={getUnifiedPercentColor(dsp.volume ?? systemVolume ?? 100)}
-              onChange={(val) => onUpdateDSP({ ...dsp, volume: val })}
+              arcColor={getUnifiedPercentColor(systemVolume !== null ? systemVolume : (dsp.volume ?? 100))}
+              onChange={(val) => {
+                if (systemVolume !== null) {
+                  playerManager.setSystemVolume(val);
+                }
+                onUpdateDSP({ ...dsp, volume: val });
+              }}
             />
             <Text style={styles.tab2KnobTitle}>
               {systemVolume !== null ? 'Volume appareil' : 'Volume'}
@@ -1652,12 +1666,12 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
               style={[
                 styles.tab2KnobValue,
                 {
-                  color: getUnifiedPercentColor(dsp.volume ?? systemVolume ?? 100),
+                  color: getUnifiedPercentColor(systemVolume !== null ? systemVolume : (dsp.volume ?? 100)),
                   fontSize: 14,
                 },
               ]}
             >
-              {Math.round(dsp.volume ?? systemVolume ?? 100)}%
+              {Math.round(systemVolume !== null ? systemVolume : (dsp.volume ?? 100))}%
             </Text>
             {systemVolume === null && (
               <Text style={styles.tab2KnobHint}>
@@ -1798,7 +1812,7 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
           onPress={() => setIsReverbModalVisible(false)}
         >
           <TouchableOpacity
-            style={styles.reverbModalCard}
+            style={[styles.reverbModalCard, { maxWidth: Math.min(modalMaxWidth, 440) }]}
             activeOpacity={1}
             onPress={(e) => e.stopPropagation?.()}
           >
@@ -1851,7 +1865,7 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
         onRequestClose={() => setIsSaveModalVisible(false)}
       >
         <View style={styles.saveModalOverlay}>
-          <View style={styles.saveModalBox}>
+          <View style={[styles.saveModalBox, { maxWidth: modalMaxWidth }]}>
             <View style={styles.saveModalHeader}>
               <View style={styles.saveModalTitleRow}>
                 <Ionicons name="save" size={22} color="#FFFFFF" />
