@@ -189,10 +189,10 @@ jobs:
           # anterieur (normal apres `npm ci`), 1 = patch casse, on echoue.
           node scripts/_patchselftest.cjs || [ $? -eq 2 ]
 
-      - name: 📱 Accept Android SDK licenses & ensure Platform 36
+      - name: 📱 Accept Android SDK licenses & ensure Platform 37
         run: |
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-36" || true
+          sdkmanager "platforms;android-37" || true
 
       - name: 🛠️ Expo Prebuild (Generate Android native project)
         run: npx expo prebuild --platform android --clean
