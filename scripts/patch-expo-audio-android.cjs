@@ -1017,7 +1017,7 @@ if (fs.existsSync(iosMediaControllerPath)) {
       /(let togglePlayPauseTarget = remoteCommandCenter\.togglePlayPauseCommand\.addTarget \{[\s\S]*?return \.success\s*\})/,
       (match) => match
         .replace('playable.pause()', 'playable.pause()\n        (playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "pause"])')
-        .replace(/playable\.play\(([^)]+)\)/, 'playable.play($1)\n        (playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "play"])')
+        .replace(/(playable\.play\([^\r\n]+\))/, '$1\n        (playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "play"])')
     );
   }
 
