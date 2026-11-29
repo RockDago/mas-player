@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
   Platform,
@@ -6,7 +6,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import Svg, { Defs, LinearGradient, Path, Stop } from 'react-native-svg';
+import { GLView, ExpoWebGLRenderingContext } from 'expo-gl';
 import { beatStore } from '../services/beatStore';
 import { Track } from '../types/audio';
 
@@ -24,6 +24,19 @@ const REACTIVITY_GAIN = {
   ultra: 1.55,
 } as const;
 
+const UNIFORM_NAMES = [
+  'res',
+  't',
+  'energy',
+  'bass',
+  'mid',
+  'high',
+  'impact',
+  'shape',
+  'flame',
+  'burst',
+] as const;
+
 const VERTEX_SHADER = `
 attribute vec2 p;
 void main() {
@@ -33,7 +46,11 @@ void main() {
 
 // Shader GLSL exact de Procedural Fire V8 (avec fondu doux sur les bords pour s'intégrer au lecteur)
 const FRAGMENT_SHADER = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
+#else
+precision mediump float;
+#endif
 uniform vec2 res;
 uniform float t, energy, bass, mid, high, impact, shape, flame, burst;
 #define PI 3.14159265359
@@ -163,19 +180,80 @@ void main() {
 }
 `;
 
+interface GLState {
+  gl: WebGLRenderingContext | ExpoWebGLRenderingContext;
+  program: WebGLProgram;
+  buffer: WebGLBuffer;
+  uniforms: Record<string, WebGLUniformLocation | null>;
+  isNative: boolean;
+}
+
+function initGLProgram(
+  gl: WebGLRenderingContext | ExpoWebGLRenderingContext,
+  isNative: boolean
+): GLState | null {
+  const compile = (type: number, src: string) => {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, src);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      console.warn('WebGL shader compile error:', gl.getShaderInfoLog(shader));
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  };
+
+  const vs = compile(gl.VERTEX_SHADER, VERTEX_SHADER);
+  const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
+  if (!vs || !fs) return null;
+
+  const program = gl.createProgram();
+  if (!program) return null;
+
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    console.warn('WebGL program link error:', gl.getProgramInfoLog(program));
+    gl.deleteProgram(program);
+    return null;
+  }
+
+  gl.useProgram(program);
+  const buffer = gl.createBuffer();
+  if (!buffer) {
+    gl.deleteProgram(program);
+    return null;
+  }
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    new Float32Array([-1, -1, 3, -1, -1, 3]),
+    gl.STATIC_DRAW
+  );
+
+  const pos = gl.getAttribLocation(program, 'p');
+  gl.enableVertexAttribArray(pos);
+  gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
+
+  gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.BLEND);
+  gl.clearColor(0, 0, 0, 0);
+
+  const uniforms: Record<string, WebGLUniformLocation | null> = {};
+  for (const name of UNIFORM_NAMES) {
+    uniforms[name] = gl.getUniformLocation(program, name);
+  }
+
+  return { gl, program, buffer, uniforms, isNative };
+}
+
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 function smoothExp(a: number, v: number, dt: number, up = 23, down = 7): number {
   return a + (v - a) * (1 - Math.exp(-dt * (v > a ? up : down)));
-}
-
-// Repli natif iOS/Android utilisant la même équation radius(a) de V8
-const NATIVE_POINTS = 120;
-function buildNativePath(px: Float32Array, py: Float32Array, count: number): string {
-  let d = `M ${px[0].toFixed(1)} ${py[0].toFixed(1)} `;
-  for (let i = 1; i < count; i++) {
-    d += `L ${px[i].toFixed(1)} ${py[i].toFixed(1)} `;
-  }
-  return d + 'Z';
 }
 
 export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
@@ -188,9 +266,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
   const [layoutWidth, setLayoutWidth] = useState<number>(windowWidth || 360);
 
   const canvasRef = useRef<any>(null);
-  const nativeGlowRef = useRef<any>(null);
-  const nativeRingRef = useRef<any>(null);
-  const nativeReflectRef = useRef<any>(null);
+  const glStateRef = useRef<GLState | null>(null);
 
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
@@ -208,14 +284,21 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
   const width = layoutWidth > 0 ? layoutWidth : windowWidth || 360;
   const height = containerHeight;
 
+  const widthRef = useRef(width);
+  widthRef.current = width;
+  const heightRef = useRef(height);
+  heightRef.current = height;
+
+  const handleNativeContextCreate = useCallback((gl: ExpoWebGLRenderingContext) => {
+    const initialized = initGLProgram(gl, true);
+    if (!initialized) return;
+    glStateRef.current = initialized;
+  }, []);
+
   useEffect(() => {
     let animId: number | null = null;
     let cancelled = false;
 
-    let gl: WebGLRenderingContext | null = null;
-    let program: WebGLProgram | null = null;
-    let buffer: WebGLBuffer | null = null;
-    const U: Record<string, WebGLUniformLocation | null> = {};
     let quality = 0.9;
     let frames = 0;
     let report = 0;
@@ -224,7 +307,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
 
     if (Platform.OS === 'web' && canvasRef.current) {
       const canvas = canvasRef.current as HTMLCanvasElement;
-      gl = canvas.getContext('webgl', {
+      const webGl = canvas.getContext('webgl', {
         alpha: true,
         premultipliedAlpha: true,
         antialias: false,
@@ -232,78 +315,26 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
         stencil: false,
         powerPreference: 'high-performance',
       });
-
-      if (gl) {
-        const compile = (type: number, src: string) => {
-          const s = gl!.createShader(type);
-          if (!s) return null;
-          gl!.shaderSource(s, src);
-          gl!.compileShader(s);
-          if (!gl!.getShaderParameter(s, gl!.COMPILE_STATUS)) {
-            console.warn('WebGL shader compile error:', gl!.getShaderInfoLog(s));
-            return null;
-          }
-          return s;
-        };
-
-        const vs = compile(gl.VERTEX_SHADER, VERTEX_SHADER);
-        const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
-        if (vs && fs) {
-          program = gl.createProgram();
-          if (program) {
-            gl.attachShader(program, vs);
-            gl.attachShader(program, fs);
-            gl.linkProgram(program);
-            if (gl.getProgramParameter(program, gl.LINK_STATUS)) {
-              gl.useProgram(program);
-              buffer = gl.createBuffer();
-              gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-              gl.bufferData(
-                gl.ARRAY_BUFFER,
-                new Float32Array([-1, -1, 3, -1, -1, 3]),
-                gl.STATIC_DRAW
-              );
-              const pos = gl.getAttribLocation(program, 'p');
-              gl.enableVertexAttribArray(pos);
-              gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
-
-              for (const name of [
-                'res',
-                't',
-                'energy',
-                'bass',
-                'mid',
-                'high',
-                'impact',
-                'shape',
-                'flame',
-                'burst',
-              ]) {
-                U[name] = gl.getUniformLocation(program, name);
-              }
-            }
-          }
-        }
+      if (webGl) {
+        glStateRef.current = initGLProgram(webGl, false);
       }
     }
 
-    const syncCanvasSize = () => {
-      if (!gl || !canvasRef.current) return;
+    const syncWebCanvasSize = (state: GLState) => {
+      if (!canvasRef.current) return;
       const canvas = canvasRef.current as HTMLCanvasElement;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const targetW = Math.max(1, Math.round(width * dpr * quality));
-      const targetH = Math.max(1, Math.round(height * dpr * quality));
+      const targetW = Math.max(1, Math.round(widthRef.current * dpr * quality));
+      const targetH = Math.max(1, Math.round(heightRef.current * dpr * quality));
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
       }
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      if (U.res) gl.uniform2f(U.res, canvas.width, canvas.height);
+      state.gl.viewport(0, 0, canvas.width, canvas.height);
+      if (state.uniforms.res) {
+        state.gl.uniform2f(state.uniforms.res, canvas.width, canvas.height);
+      }
     };
-
-    if (gl) {
-      syncCanvasSize();
-    }
 
     // États de lissage exacts de Procedural Fire V8
     let e = 0;
@@ -317,12 +348,6 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
     let lastMs = 0;
     let lastBeatCount = -1;
     let localBeat = 0;
-
-    // Tampons pour le repli natif
-    const npx = new Float32Array(NATIVE_POINTS);
-    const npy = new Float32Array(NATIVE_POINTS);
-    const nrx = new Float32Array(NATIVE_POINTS);
-    const nry = new Float32Array(NATIVE_POINTS);
 
     const stopLoop = () => {
       if (animId !== null) {
@@ -394,21 +419,37 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
 
       phase += dt * (0.25 + e * 1.6);
 
-      if (Platform.OS === 'web' && gl && program) {
-        syncCanvasSize();
-        if (U.t) gl.uniform1f(U.t, phase);
-        if (U.energy) gl.uniform1f(U.energy, e);
-        if (U.bass) gl.uniform1f(U.bass, b);
-        if (U.mid) gl.uniform1f(U.mid, m);
-        if (U.high) gl.uniform1f(U.high, h);
-        if (U.impact) gl.uniform1f(U.impact, blast);
-        if (U.shape) gl.uniform1f(U.shape, s);
-        if (U.flame) gl.uniform1f(U.flame, f);
-        if (U.burst) gl.uniform1f(U.burst, blast);
+      const state = glStateRef.current;
+      if (!state) return;
 
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const { gl, uniforms: U, isNative } = state;
+      if (isNative) {
+        const w = gl.drawingBufferWidth;
+        const hBuf = gl.drawingBufferHeight;
+        if (w <= 0 || hBuf <= 0) return;
+        gl.viewport(0, 0, w, hBuf);
+        if (U.res) gl.uniform2f(U.res, w, hBuf);
+      } else {
+        syncWebCanvasSize(state);
+      }
 
-        // Auto-ajustement qualité pour garantir 60 FPS constants
+      if (U.t) gl.uniform1f(U.t, phase);
+      if (U.energy) gl.uniform1f(U.energy, e);
+      if (U.bass) gl.uniform1f(U.bass, b);
+      if (U.mid) gl.uniform1f(U.mid, m);
+      if (U.high) gl.uniform1f(U.high, h);
+      if (U.impact) gl.uniform1f(U.impact, blast);
+      if (U.shape) gl.uniform1f(U.shape, s);
+      if (U.flame) gl.uniform1f(U.flame, f);
+      if (U.burst) gl.uniform1f(U.burst, blast);
+
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      if (isNative) {
+        (gl as ExpoWebGLRenderingContext).endFrameEXP();
+      } else {
+        // Auto-ajustement qualité pour garantir 60 FPS constants sur Web
         frames++;
         if (ms - report >= 1000) {
           const fps = (frames * 1000) / (ms - report);
@@ -423,54 +464,6 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
             quality = Math.min(1.0, quality + 0.05);
             fast = 0;
           }
-        }
-      } else {
-        // Repli natif iOS/Android 60 FPS avec l'équation exacte radius(a) de V8
-        const cx = width * 0.5;
-        const cy = height * 0.43;
-        const scale = height;
-
-        for (let i = 0; i < NATIVE_POINTS; i++) {
-          const a = (i / NATIVE_POINTS) * Math.PI * 2 - Math.PI / 2;
-          const rNorm =
-            0.275 +
-            e * 0.016 +
-            s *
-              (0.038 * Math.sin(a * 5 + phase * 0.95) +
-                0.019 * Math.sin(a * 7 - phase * 1.4) +
-                0.012 * Math.sin(a * 3 + phase * 0.7));
-          const r = rNorm * scale;
-          const x = cx + Math.cos(a) * r;
-          const y = cy + Math.sin(a) * r;
-          npx[i] = x;
-          npy[i] = y;
-
-          const dy = y - cy;
-          nrx[i] = x + Math.sin(dy * 0.12 + phase * 2.4) * (1.5 + e * 4);
-          nry[i] = cy + scale * 0.385 - dy * 0.3;
-        }
-
-        const orbD = buildNativePath(npx, npy, NATIVE_POINTS);
-        const refD = buildNativePath(nrx, nry, NATIVE_POINTS);
-
-        if (nativeGlowRef.current?.setNativeProps) {
-          nativeGlowRef.current.setNativeProps({
-            d: orbD,
-            strokeWidth: (6 + e * 6 + f * 4).toFixed(1),
-            strokeOpacity: (0.28 + e * 0.45).toFixed(2),
-          });
-        }
-        if (nativeRingRef.current?.setNativeProps) {
-          nativeRingRef.current.setNativeProps({
-            d: orbD,
-            strokeWidth: (2.0 + e * 1.6).toFixed(1),
-          });
-        }
-        if (nativeReflectRef.current?.setNativeProps) {
-          nativeReflectRef.current.setNativeProps({
-            d: refD,
-            strokeOpacity: (0.18 + e * 0.35).toFixed(2),
-          });
         }
       }
     };
@@ -492,12 +485,14 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
       cancelled = true;
       stopLoop();
       appStateSub?.remove();
-      if (gl) {
-        if (buffer) gl.deleteBuffer(buffer);
-        if (program) gl.deleteProgram(program);
+      const state = glStateRef.current;
+      if (state) {
+        state.gl.deleteBuffer(state.buffer);
+        state.gl.deleteProgram(state.program);
+        glStateRef.current = null;
       }
     };
-  }, [width, height]);
+  }, []);
 
   return (
     <View
@@ -523,43 +518,11 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
           }
         />
       ) : (
-        <Svg
-          width={width}
-          height={height}
-          viewBox={`0 0 ${width} ${height}`}
-          style={StyleSheet.absoluteFill}
-        >
-          <Defs>
-            <LinearGradient id="v8Palette" x1="0" y1="0" x2="1" y2="0">
-              <Stop offset="0%" stopColor="#FF3802" stopOpacity="1" />
-              <Stop offset="50%" stopColor="#FF9B47" stopOpacity="1" />
-              <Stop offset="100%" stopColor="#FFD1C4" stopOpacity="1" />
-            </LinearGradient>
-          </Defs>
-          <Path
-            ref={nativeReflectRef}
-            d="M 0 0"
-            fill="none"
-            stroke="url(#v8Palette)"
-            strokeWidth={3}
-            strokeOpacity={0.2}
-          />
-          <Path
-            ref={nativeGlowRef}
-            d="M 0 0"
-            fill="none"
-            stroke="url(#v8Palette)"
-            strokeWidth={7}
-            strokeOpacity={0.35}
-          />
-          <Path
-            ref={nativeRingRef}
-            d="M 0 0"
-            fill="none"
-            stroke="url(#v8Palette)"
-            strokeWidth={2.2}
-          />
-        </Svg>
+        <GLView
+          style={styles.glView}
+          msaaSamples={0}
+          onContextCreate={handleNativeContextCreate}
+        />
       )}
     </View>
   );
@@ -570,6 +533,11 @@ const styles = StyleSheet.create({
     width: '100%',
     position: 'relative',
     overflow: 'hidden',
+    backgroundColor: 'transparent',
+  },
+  glView: {
+    width: '100%',
+    height: '100%',
     backgroundColor: 'transparent',
   },
 });
