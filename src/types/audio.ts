@@ -64,6 +64,7 @@ export interface EqualizerPreset {
    */
   bass?: number; // -12 to +12 dB — ignoré à la sélection, conservé pour migration
   treble?: number; // -12 to +12 dB — ignoré à la sélection, conservé pour migration
+  stereoExpansion?: number; // Optional width applied when selecting a spatial preset.
   preamp: number; // -6 to +6 dB
   bands: number[]; // 10 bands gains in dB
 }

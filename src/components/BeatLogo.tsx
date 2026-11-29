@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useMemo } from 'react';
-import { View, Animated, StyleSheet, Image, useWindowDimensions, Platform, AppState } from 'react-native';
+import { View, Animated, StyleSheet, Image, Platform, AppState } from 'react-native';
 import { beatStore } from '../services/beatStore';
+import { useResponsive } from '../hooks/useResponsive';
 
 interface BeatLogoProps {
   size?: number;
@@ -13,16 +14,17 @@ interface BeatLogoProps {
  * Utilise la boucle ultra-légère synchronisée avec `beatStore` (60 fps direct sans re-render React).
  */
 export const BeatLogo: React.FC<BeatLogoProps> = ({ size: propSize }) => {
-  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight, isTablet, isDesktop } = useResponsive();
 
   // Calcul adaptatif : prend en compte la largeur ET la hauteur disponible
   const logoSize = useMemo(() => {
     if (propSize && propSize > 0) return propSize;
-    // Sur petits écrans verticaux (Android 16:9 / 18:9), on borne par la hauteur pour ne pas étouffer les contrôles
+    // Sur petits écrans verticaux (360-375px), on borne par la hauteur pour ne pas étouffer les contrôles
+    const maxCap = isDesktop ? 260 : isTablet ? 240 : 205;
     const maxByHeight = Math.round(windowHeight * 0.22);
     const maxByWidth = Math.round(windowWidth * 0.46);
-    return Math.min(205, Math.max(115, Math.min(maxByWidth, maxByHeight)));
-  }, [propSize, windowWidth, windowHeight]);
+    return Math.min(maxCap, Math.max(115, Math.min(maxByWidth, maxByHeight)));
+  }, [propSize, windowWidth, windowHeight, isTablet, isDesktop]);
 
   const containerRef = useRef<any>(null);
   const glowRef = useRef<any>(null);

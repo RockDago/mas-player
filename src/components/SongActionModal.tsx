@@ -16,6 +16,7 @@ import * as Haptics from 'expo-haptics';
 import { Track, Playlist } from '../types/audio';
 import { formatTime } from '../services/audioService';
 import { LanguageCode, getTranslation } from '../i18n/translations';
+import { useResponsive } from '../hooks/useResponsive';
 
 interface SongActionModalProps {
   visible: boolean;
@@ -56,6 +57,7 @@ export const SongActionModal: React.FC<SongActionModalProps> = ({
   // Marge système mesurée. La modale est montée hors du `SafeAreaProvider`
   // de l'écran, elle la lit donc par contexte — voir src/theme/insets.ts.
   const insets = useScreenInsets();
+  const { modalMaxWidth } = useResponsive();
   const [subModal, setSubModal] = useState<'none' | 'editTags' | 'addToPlaylist' | 'trackInfo'>('none');
   const [editTitle, setEditTitle] = useState<string>('');
   const [editArtist, setEditArtist] = useState<string>('');
@@ -310,7 +312,7 @@ export const SongActionModal: React.FC<SongActionModalProps> = ({
                 },
               ]}
             >
-              <View style={styles.subBox}>
+              <View style={[styles.subBox, { maxWidth: modalMaxWidth }]}>
                 <View style={styles.subHeader}>
                   <Text style={styles.subTitle}>Éditeur de Tags MAS Player</Text>
                   <TouchableOpacity onPress={() => setSubModal('none')}>
@@ -407,7 +409,7 @@ export const SongActionModal: React.FC<SongActionModalProps> = ({
                 },
               ]}
             >
-              <View style={styles.subBox}>
+              <View style={[styles.subBox, { maxWidth: modalMaxWidth }]}>
                 <View style={styles.subHeader}>
                   <Text style={styles.subTitle}>Ajouter à une playlist</Text>
                   <TouchableOpacity onPress={() => setSubModal('none')}>
@@ -519,7 +521,7 @@ export const SongActionModal: React.FC<SongActionModalProps> = ({
                 },
               ]}
             >
-              <View style={styles.subBox}>
+              <View style={[styles.subBox, { maxWidth: modalMaxWidth }]}>
                 <View style={styles.subHeader}>
                   <Text style={styles.subTitle}>Détails Techniques Audio</Text>
                   <TouchableOpacity onPress={() => setSubModal('none')}>

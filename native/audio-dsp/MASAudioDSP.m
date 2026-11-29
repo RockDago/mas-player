@@ -73,6 +73,8 @@ struct MASAudioDSPState {
   double reverbMix;
   
   // Delay lines for basic reverb (Comb filters)
+  double dampStateL[4];
+  double dampStateR[4];
   DelayLine combsL[4];
   DelayLine combsR[4];
   DelayLine allpassesL[2];
@@ -130,6 +132,21 @@ static void MASAudioDSPUpdateCoefficients(MASAudioDSPState *state) {
   }
 }
 
+static void MASAudioDSPConfigureReverb(MASAudioDSPState *state) {
+  const int lengths[] = {1116, 1188, 1277, 1356, 225, 341};
+  const double scale = state->sampleRate / 44100.0;
+  for (int i = 0; i < 6; i++) {
+    DelayLine *left = i < 4 ? &state->combsL[i] : &state->allpassesL[i - 4];
+    DelayLine *right = i < 4 ? &state->combsR[i] : &state->allpassesR[i - 4];
+    DelayLineFree(left);
+    DelayLineFree(right);
+    DelayLineInit(left, (int)lround(lengths[i] * scale));
+    DelayLineInit(right, (int)lround((lengths[i] + 23) * scale));
+  }
+  memset(state->dampStateL, 0, sizeof(state->dampStateL));
+  memset(state->dampStateR, 0, sizeof(state->dampStateR));
+}
+
 MASAudioDSPState *MASAudioDSPCreate(void) {
   MASAudioDSPState *state = calloc(1, sizeof(MASAudioDSPState));
   if (!state) return NULL;
@@ -138,21 +155,7 @@ MASAudioDSPState *MASAudioDSPCreate(void) {
   state->sampleRate = 44100.0;
   MASAudioDSPUpdateCoefficients(state);
   
-  // Init simple reverb delay lines (lengths scaled for 44.1kHz roughly)
-  DelayLineInit(&state->combsL[0], 1116);
-  DelayLineInit(&state->combsL[1], 1188);
-  DelayLineInit(&state->combsL[2], 1277);
-  DelayLineInit(&state->combsL[3], 1356);
-  DelayLineInit(&state->combsR[0], 1116+23);
-  DelayLineInit(&state->combsR[1], 1188+23);
-  DelayLineInit(&state->combsR[2], 1277+23);
-  DelayLineInit(&state->combsR[3], 1356+23);
-  
-  DelayLineInit(&state->allpassesL[0], 225);
-  DelayLineInit(&state->allpassesL[1], 341);
-  DelayLineInit(&state->allpassesR[0], 225+23);
-  DelayLineInit(&state->allpassesR[1], 341+23);
-  
+  MASAudioDSPConfigureReverb(state);
   return state;
 }
 
@@ -196,8 +199,12 @@ void MASAudioDSPSetParameters(MASAudioDSPState *state, BOOL enabled, NSArray<NSN
 void MASAudioDSPSetSampleRate(MASAudioDSPState *state, double sampleRate) {
   if (!state || !isfinite(sampleRate) || sampleRate <= 0.0) return;
   os_unfair_lock_lock(&state->lock);
-  state->sampleRate = sampleRate;
-  MASAudioDSPUpdateCoefficients(state);
+  if (state->sampleRate != sampleRate) {
+    state->sampleRate = sampleRate;
+    MASAudioDSPConfigureReverb(state);
+    MASAudioDSPUpdateCoefficients(state);
+    memset(state->channelStates, 0, sizeof(state->channelStates));
+  }
   os_unfair_lock_unlock(&state->lock);
 }
 
@@ -224,10 +231,6 @@ static inline double MASAudioDSPSoftLimit(double sample) {
   const double compressed = threshold + margin * tanh((absX - threshold) / margin);
   return sample < 0.0 ? -compressed : compressed;
 }
-
-// Global damp states for reverb
-static double dampStateL[4] = {0};
-static double dampStateR[4] = {0};
 
 void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MASFrameCount frameCount, BOOL nonInterleaved) {
   if (!state || !state->hasProcessing) return;
@@ -271,6 +274,21 @@ void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MA
   // normalisation qui remplace la compensation par `1/(1-fb)` : elle borne le
   // gain du reseau a -12 dB quelle que soit la taille de la piece, sans
   // introduire de division ni dependre du feedback.
+
+  if (bufferList->mNumberBuffers == 1 && bufferList->mBuffers[0].mNumberChannels == 1) {
+    AudioBuffer buffer = bufferList->mBuffers[0];
+    float *mono = (float *)buffer.mData;
+    if (mono) {
+      MASFrameCount count = MIN(frameCount, buffer.mDataByteSize / sizeof(float));
+      for (MASFrameCount i = 0; i < count; i++) {
+        double value = mono[i] * preamp;
+        if (state->enabled) value = MASAudioDSPFilterSample(state, 0, value);
+        mono[i] = (float)(limit ? MASAudioDSPSoftLimit(value) : fmax(-1.0, fmin(1.0, value)));
+      }
+    }
+    os_unfair_lock_unlock(&state->lock);
+    return;
+  }
 
   if (nonInterleaved && bufferList->mNumberBuffers >= 2) {
     float *leftChannel = (float *)bufferList->mBuffers[0].mData;
@@ -317,8 +335,8 @@ void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MA
       if (reverb) {
           double outL = 0, outR = 0;
           for (int c=0; c<4; c++) {
-              outL += DelayLineProcessComb(&state->combsL[c], l, roomSize, damp, &dampStateL[c]);
-              outR += DelayLineProcessComb(&state->combsR[c], r, roomSize, damp, &dampStateR[c]);
+              outL += DelayLineProcessComb(&state->combsL[c], l, roomSize, damp, &state->dampStateL[c]);
+              outR += DelayLineProcessComb(&state->combsR[c], r, roomSize, damp, &state->dampStateR[c]);
           }
           // Normalisation du wet : voir MASAudioDSPCombNormalization. Elle
           // borne le gain du reseau de peignes, que la somme des 4 laissait
@@ -385,8 +403,8 @@ void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MA
         if (reverb) {
             double outL = 0, outR = 0;
             for (int c=0; c<4; c++) {
-                outL += DelayLineProcessComb(&state->combsL[c], l, roomSize, damp, &dampStateL[c]);
-                outR += DelayLineProcessComb(&state->combsR[c], r, roomSize, damp, &dampStateR[c]);
+                outL += DelayLineProcessComb(&state->combsL[c], l, roomSize, damp, &state->dampStateL[c]);
+                outR += DelayLineProcessComb(&state->combsR[c], r, roomSize, damp, &state->dampStateR[c]);
             }
             outL *= MASAudioDSPCombNormalization;
             outR *= MASAudioDSPCombNormalization;

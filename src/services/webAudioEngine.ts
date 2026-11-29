@@ -12,25 +12,23 @@ type AudioContextWindow = Window & {
 const BEAT_ANALYSER_FFT_SIZE = 2048;
 const VOLUME_RAMP_SECONDS = 0.02;
 
-/**
- * Plafond du limiteur, en dBFS.
- *
- * Décision mesurée du 5 octobre 2026 (cf. mémoire `mas-player-limiter-hard-ceiling`) :
- * le limiteur est un **plafond dur**, ratio 1 — et non le ratio 20 classique.
- * La courbe ratio 20 vaut `0.05·db − 2.85` : elle comprime sans borner, et une
- * crête à +60 dBFS ressort encore à +0.15 dBFS, au-dessus du zéro numérique.
- * Or les préréglages sortent la chaîne jusqu'à +12 dBFS brut : un étage qui
- * laisse passer le zéro n'empêche pas l'écrêtage qu'il est censé empêcher.
- * La compression résiduelle vient de l'enveloppe temporelle, pas de la courbe.
- *
- * Conséquence assumée : 0 dBFS ressort à −3.00 dBFS au lieu de −2.85. Les deux
- * plateformes sont alignées sur cette fonction, à vérifier par le calcul.
- */
 const LIMIT_THRESHOLD_DB = -3;
-/** Attaque du limiteur, en secondes. */
-const LIMIT_ATTACK_S = 0.002;
-/** Relâchement du limiteur, en secondes. */
-const LIMIT_RELEASE_S = 0.12;
+
+// A short quadratic knee joins unity gain to a constant sample ceiling.
+function buildLimiterCurve(): Float32Array<ArrayBuffer> {
+  const ceiling = 10 ** (LIMIT_THRESHOLD_DB / 20);
+  const knee = 0.04;
+  const start = ceiling - knee;
+  const curve = new Float32Array(8193);
+  for (let i = 0; i < curve.length; i++) {
+    const input = 2 * i / (curve.length - 1) - 1;
+    const level = Math.abs(input);
+    const excess = Math.min(Math.max(level - start, 0), 2 * knee);
+    const output = Math.min(level, start) + excess - excess * excess / (4 * knee);
+    curve[i] = Math.sign(input) * output;
+  }
+  return curve;
+}
 
 /**
  * Gains de canal de la balance — la loi exacte du DSP natif.
@@ -138,10 +136,7 @@ function buildReverbImpulse(
 
     let lowpass = 0;
     const tailSamples = Math.max(1, length - preDelaySamples);
-    // Décroissance calée sur le RT60 : 10^(-3·t) vaut −60 dB exactement à t = 1,
-    // donc la queue atteint le seuil à la fin du buffer. C'est la définition du
-    // RT60, et c'est ce que l'interface annonce.
-    const decayPerSample = (3 * Math.log(10)) / tailSamples;
+    const decayPerSample = (3 * Math.log(10)) / (sampleRate * rt60);
 
     for (let i = 0; i < length; i += 1) {
       if (i < preDelaySamples) {
@@ -240,7 +235,8 @@ export class WebAudioEngine {
     dry: GainNode;
     merger: GainNode;
   } | null = null;
-  private limiter: DynamicsCompressorNode | null = null;
+  private readonly limiterCurve = buildLimiterCurve();
+  private limiter: WaveShaperNode | null = null;
   /** Empreinte des derniers paramètres d'impulsion, pour ne regénérer que si besoin. */
   private reverbKey = '';
   private equalizerFilters: BiquadFilterNode[] = [];
@@ -279,6 +275,9 @@ export class WebAudioEngine {
     // La balance n'existait pas côté web : le graphe s'arrêtait au volume, donc
     // le knob L/R ne pilotait que l'affichage. Voir balanceNodes pour le choix
     // du splitter/gains plutôt que d'un StereoPannerNode.
+    // Upmix mono to both speakers before the discrete channel splitter.
+    preampGain.channelCount = 2;
+    preampGain.channelCountMode = 'explicit';
     const balanceSplitter = context.createChannelSplitter(2);
     const balanceLeft = context.createGain();
     const balanceRight = context.createGain();
@@ -323,10 +322,6 @@ export class WebAudioEngine {
     // les gains dry/wet. Branchée en aval du Mid-Side, comme le natif, où le
     // Freeverb s'applique sur le signal déjà filtré, équilibré et mixé.
     const reverbConvolver = context.createConvolver();
-    try {
-      reverbConvolver.buffer = buildReverbImpulse(context, 40, 50);
-      this.reverbKey = '40:50';
-    } catch (_) {}
     const reverbWet = context.createGain();
     const reverbDry = context.createGain();
     const reverbMerger = context.createGain();
@@ -336,18 +331,8 @@ export class WebAudioEngine {
       dry: reverbDry,
       merger: reverbMerger,
     };
-    // Limiteur : absent du moteur web depuis la simplification du pipeline, la
-    // pastille LIMIT de l'interface ne commandait donc rien sur navigateur. Il
-    // se place en TOUT DERNIER, après balance, Mid-Side et réverbération : c'est
-    // le seul endroit où l'écrêtage rattrape toutes les crêtes, y compris
-    // celles produites par les effets eux-mêmes. Ratio 1 = plafond dur, voir
-    // LIMIT_THRESHOLD_DB pour la mesure qui motive ce choix.
-    const limiter = context.createDynamicsCompressor();
-    limiter.threshold.value = LIMIT_THRESHOLD_DB;
-    limiter.knee.value = 0;
-    limiter.ratio.value = 1;
-    limiter.attack.value = LIMIT_ATTACK_S;
-    limiter.release.value = LIMIT_RELEASE_S;
+    const limiter = context.createWaveShaper();
+    limiter.curve = this.limiterCurve;
     this.limiter = limiter;
     this.equalizerFilters = equalizerFilters;
     analyser.fftSize = BEAT_ANALYSER_FFT_SIZE;
@@ -511,34 +496,9 @@ export class WebAudioEngine {
     }
   }
 
-  /**
-   * Commute le limiteur (plafond dur) via la pastille LIMIT de l'interface.
-   *
-   * ⚠ Le bypass ne remet PAS le ratio à 20, contrairement à une version
-   * antérieure de ce fichier : en bypass, seuil et ratio restent le plafond
-   * (threshold 0 dBFS, ratio 1), ce qui laisse passer le signal intact en
-   * dessous de 0 dBFS sans jamais appliquer la courbe de compression. C'est le
-   * comportement qu'un interrupteur « désactivé » doit avoir — un ratio 20 en
-   * bypass continuerait de compresser, c'est-à-dire de ne pas être un bypass.
-   */
   setLimiter(enabled: boolean) {
-    if (!this.ctx || !this.limiter) return;
-    const now = this.ctx.currentTime;
-    this.limiter.threshold.setTargetAtTime(
-      enabled ? LIMIT_THRESHOLD_DB : 0,
-      now,
-      VOLUME_RAMP_SECONDS
-    );
-    this.limiter.attack.setTargetAtTime(
-      enabled ? LIMIT_ATTACK_S : 0,
-      now,
-      VOLUME_RAMP_SECONDS
-    );
-    this.limiter.release.setTargetAtTime(
-      enabled ? LIMIT_RELEASE_S : 0,
-      now,
-      VOLUME_RAMP_SECONDS
-    );
+    if (!this.limiter || enabled === (this.limiter.curve !== null)) return;
+    this.limiter.curve = enabled ? this.limiterCurve : null;
   }
 
   async resume() {

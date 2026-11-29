@@ -47,6 +47,7 @@ function patchAndroidVolume() {
   private var systemVolumeReceiver: BroadcastReceiver? = null
 
   private fun readSystemVolumePercent(): Double {
+    if (!::audioManager.isInitialized) return 100.0
     val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
     if (max <= 0) return 100.0
     val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -54,6 +55,7 @@ function patchAndroidVolume() {
   }
 
   private fun emitSystemVolumeIfChanged() {
+    if (!::audioManager.isInitialized) return
     val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
     if (max <= 0) return
     val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -158,6 +160,7 @@ function patchAndroidVolume() {
     }
 
     Function("setSystemVolume") { volumePercent: Double ->
+      if (!::audioManager.isInitialized) return@Function
       val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
       if (max <= 0) return@Function
       val clamped = volumePercent.coerceIn(0.0, 100.0)
@@ -204,11 +207,26 @@ function patchIosVolume() {
   #if os(iOS)
   private var volumeObservation: NSKeyValueObservation?
   private lazy var systemVolumeView: MPVolumeView = {
-    let view = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 1, height: 1))
+    let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
     view.showsVolumeSlider = true
+    view.alpha = 0.0001
+    view.isUserInteractionEnabled = false
+    view.clipsToBounds = true
     return view
   }()
   #endif`
+    );
+  } else {
+    content = content.replace(
+      /private lazy var systemVolumeView: MPVolumeView = \{[\s\S]*?\}\(\)/,
+      `private lazy var systemVolumeView: MPVolumeView = {
+    let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+    view.showsVolumeSlider = true
+    view.alpha = 0.0001
+    view.isUserInteractionEnabled = false
+    view.clipsToBounds = true
+    return view
+  }()`
     );
   }
 
@@ -266,6 +284,38 @@ function patchIosVolume() {
   if (!content.includes(fnAnchor)) {
     throw new Error('[audio-volume] Could not find setAudioModeAsync in AudioModule.swift');
   }
+  const iosSetSystemVolumeBlock = `    Function("setSystemVolume") { (volumePercent: Double) in
+      #if os(iOS)
+      let clamped = Float(max(0.0, min(100.0, volumePercent)) / 100.0)
+      DispatchQueue.main.async {
+        let wasAttached = self.systemVolumeView.superview != nil
+        if !wasAttached {
+          let activeScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+          if let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first {
+            window.addSubview(self.systemVolumeView)
+            self.systemVolumeView.layoutIfNeeded()
+          }
+        }
+        let applyValue = {
+          if let slider = self.systemVolumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
+            slider.setValue(clamped, animated: false)
+            slider.sendActions(for: .valueChanged)
+          }
+        }
+        if wasAttached {
+          applyValue()
+        } else {
+          DispatchQueue.main.async {
+            applyValue()
+          }
+        }
+      }
+      #endif
+    }`;
+
   if (!content.includes('Function("getSystemVolume")')) {
     content = content.replace(
       fnAnchor,
@@ -277,23 +327,14 @@ function patchIosVolume() {
       #endif
     }
 
-    Function("setSystemVolume") { (volumePercent: Double) in
-      #if os(iOS)
-      let clamped = Float(max(0.0, min(100.0, volumePercent)) / 100.0)
-      DispatchQueue.main.async {
-        if self.systemVolumeView.superview == nil,
-           let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-           let window = windowScene.windows.first {
-          window.addSubview(self.systemVolumeView)
-        }
-        if let slider = self.systemVolumeView.subviews.first(where: { $0 is UISlider }) as? UISlider {
-          slider.setValue(clamped, animated: false)
-        }
-      }
-      #endif
-    }
+${iosSetSystemVolumeBlock}
 
 ${fnAnchor}`
+    );
+  } else {
+    content = content.replace(
+      /    Function\("setSystemVolume"\) \{ \(volumePercent: Double\) in[\s\S]*?\n    \}/,
+      iosSetSystemVolumeBlock
     );
   }
 

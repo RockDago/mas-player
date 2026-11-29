@@ -12,6 +12,7 @@ import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.max
 import kotlin.math.min
@@ -118,6 +119,7 @@ class AudioDSPProcessor : BaseAudioProcessor() {
   }
 
   private var sampleRate = 44100
+  private var floatPcm = false
   private var channelCount = 0
   private var configuredRevision = -1L
   private var coefficients = emptyArray<Coefficients>()
@@ -138,11 +140,17 @@ class AudioDSPProcessor : BaseAudioProcessor() {
     }
     sampleRate = inputAudioFormat.sampleRate
     channelCount = inputAudioFormat.channelCount
+    floatPcm = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
+    channelStates = emptyArray()
+    dampStateL.fill(0.0)
+    dampStateR.fill(0.0)
 
-    combsL = arrayOf(DelayLine(1116), DelayLine(1188), DelayLine(1277), DelayLine(1356))
-    combsR = arrayOf(DelayLine(1139), DelayLine(1211), DelayLine(1300), DelayLine(1379))
-    allpassesL = arrayOf(DelayLine(225), DelayLine(341))
-    allpassesR = arrayOf(DelayLine(248), DelayLine(364))
+    fun delay(samplesAt44100: Int) =
+      DelayLine(max(1, (samplesAt44100 * (sampleRate / 44100.0)).roundToInt()))
+    combsL = arrayOf(delay(1116), delay(1188), delay(1277), delay(1356))
+    combsR = arrayOf(delay(1139), delay(1211), delay(1300), delay(1379))
+    allpassesL = arrayOf(delay(225), delay(341))
+    allpassesR = arrayOf(delay(248), delay(364))
 
     configuredRevision = -1L
     return inputAudioFormat
@@ -203,19 +211,21 @@ class AudioDSPProcessor : BaseAudioProcessor() {
 
     val position = inputBuffer.position()
     val limitBuffer = inputBuffer.limit()
-    val frameCount = (limitBuffer - position) / (channelCount * 2)
+    val sampleBytes = if (floatPcm) 4 else 2
+    val frameBytes = channelCount * sampleBytes
+    val frameCount = (limitBuffer - position) / frameBytes
 
     val outputBuffer = replaceOutputBuffer(limitBuffer - position)
     outputBuffer.order(ByteOrder.nativeOrder())
 
     var offset = position
     for (i in 0 until frameCount) {
-      var l = inputBuffer.getShort(offset).toDouble() / 32768.0 * linearPreamp
-      var r = if (channelCount > 1) inputBuffer.getShort(offset + 2).toDouble() / 32768.0 * linearPreamp else l
+      var l = readSample(inputBuffer, offset) * linearPreamp
+      var r = if (channelCount > 1) readSample(inputBuffer, offset + sampleBytes) * linearPreamp else l
 
       if (eqActive) {
-        l = filterSample(0, l)
-        r = filterSample(if (channelCount > 1) 1 else 0, r)
+        l = filterSample(0, l, currentSettings.bands)
+        r = if (channelCount > 1) filterSample(1, r, currentSettings.bands) else l
       }
 
       if (stereo != 0.0 && channelCount > 1) {
@@ -226,8 +236,10 @@ class AudioDSPProcessor : BaseAudioProcessor() {
         r = m - s
       }
 
-      l *= balL
-      r *= balR
+      if (channelCount > 1) {
+        l *= balL
+        r *= balR
+      }
 
       if (reverb && channelCount > 1) {
         var outL = 0.0
@@ -257,15 +269,27 @@ class AudioDSPProcessor : BaseAudioProcessor() {
         r = if (r > 1.0) 1.0 else if (r < -1.0) -1.0 else r
       }
 
-      outputBuffer.putShort((l * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
-      if (channelCount > 1) {
-        outputBuffer.putShort((r * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
+      writeSample(outputBuffer, l)
+      if (channelCount > 1) writeSample(outputBuffer, r)
+      // Spatial processing acts on the front pair. Preserve each surround sample bit-for-bit.
+      for (channel in 2 until channelCount) {
+        val index = offset + channel * sampleBytes
+        if (floatPcm) outputBuffer.putInt(inputBuffer.getInt(index))
+        else outputBuffer.putShort(inputBuffer.getShort(index))
       }
-      offset += channelCount * 2
+      offset += frameBytes
     }
 
     inputBuffer.position(limitBuffer)
     outputBuffer.flip()
+  }
+
+  private fun readSample(buffer: ByteBuffer, offset: Int): Double =
+    if (floatPcm) buffer.getFloat(offset).toDouble() else buffer.getShort(offset) / 32768.0
+
+  private fun writeSample(buffer: ByteBuffer, value: Double) {
+    if (floatPcm) buffer.putFloat(value.toFloat())
+    else buffer.putShort((value * 32768.0).roundToInt().coerceIn(-32768, 32767).toShort())
   }
 
   private fun softLimit(sample: Double): Double {
@@ -299,13 +323,11 @@ class AudioDSPProcessor : BaseAudioProcessor() {
     }
   }
 
-  private fun filterSample(channel: Int, sample: Double): Double {
+  private fun filterSample(channel: Int, sample: Double, gains: List<Double>): Double {
     var output = sample
     val states = channelStates[channel]
-    val currentSettings = settings.get()
-    
     for (i in 0 until 10) {
-      if (currentSettings.bands[i] == 0.0) continue
+      if (gains[i] == 0.0) continue
       val c = coefficients[i]
       val s = states[i]
       val out = (c.b0 * output) + s.z1

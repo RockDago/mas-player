@@ -69,7 +69,8 @@
             }
           }
         }
-      ]
+      ],
+      "expo-status-bar"
     ],
     "web": {
       "name": "MAS Player",

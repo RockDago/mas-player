@@ -997,67 +997,28 @@ if (fs.existsSync(iosMediaControllerPath)) {
     );
   }
 
-  // 3b. Ajout des commandes Next / Previous et propagation des événements vers JS
-  if (!mediaController.includes('nextTrackCommand.isEnabled = true')) {
-    const playPauseTargetRegex = /remoteCommandCenter\.playCommand\.addTarget \{[\s\S]*?remoteCommandCenter\.togglePlayPauseCommand\.addTarget \{[\s\S]*?return \.success\s*\}/;
-    const newPlayPauseTarget = `disableRemoteCommands()
-
-    remoteCommandCenter.playCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-
-      player.play(at: Float(player.currentRate > 0 ? player.currentRate : 1.0))
-      player.emit(event: "onRemoteCommand", payload: ["action": "play"])
-      return .success
-    }
-
-    remoteCommandCenter.pauseCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-
-      player.ref.pause()
-      MediaController.shared.updateNowPlayingInfo(for: player)
-      player.emit(event: "onRemoteCommand", payload: ["action": "pause"])
-      return .success
-    }
-
-    remoteCommandCenter.nextTrackCommand.isEnabled = true
-    remoteCommandCenter.nextTrackCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-      player.emit(event: "onRemoteCommand", payload: ["action": "next"])
-      return .success
-    }
-
-    remoteCommandCenter.previousTrackCommand.isEnabled = true
-    remoteCommandCenter.previousTrackCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-      player.emit(event: "onRemoteCommand", payload: ["action": "previous"])
-      return .success
-    }
-
-    remoteCommandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
-      guard let player = self?.activePlayer else {
-        return .commandFailed
-      }
-
-      if player.isPlaying {
-        player.ref.pause()
-        MediaController.shared.updateNowPlayingInfo(for: player)
-        player.emit(event: "onRemoteCommand", payload: ["action": "pause"])
-      } else {
-        player.play(at: Float(player.currentRate > 0 ? player.currentRate : 1.0))
-        player.emit(event: "onRemoteCommand", payload: ["action": "play"])
-      }
-      return .success
-    }`;
-
-    mediaController = mediaController.replace(playPauseTargetRegex, newPlayPauseTarget);
+  // 3b. Ajout de la propagation des événements onRemoteCommand vers JS (expo-audio 58 activePlayable)
+  if (mediaController.includes('activePlayable') && !mediaController.includes('(playable as? AudioPlayer)?.emit(event: "onRemoteCommand"')) {
+    mediaController = mediaController.replace(
+      /(let playTarget = remoteCommandCenter\.playCommand\.addTarget \{[\s\S]*?return \.success\s*\})/,
+      (match) => match.replace(
+        'return .success',
+        '(playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "play"])\n      return .success'
+      )
+    );
+    mediaController = mediaController.replace(
+      /(let pauseTarget = remoteCommandCenter\.pauseCommand\.addTarget \{[\s\S]*?return \.success\s*\})/,
+      (match) => match.replace(
+        'return .success',
+        '(playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "pause"])\n      return .success'
+      )
+    );
+    mediaController = mediaController.replace(
+      /(let togglePlayPauseTarget = remoteCommandCenter\.togglePlayPauseCommand\.addTarget \{[\s\S]*?return \.success\s*\})/,
+      (match) => match
+        .replace('playable.pause()', 'playable.pause()\n        (playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "pause"])')
+        .replace(/playable\.play\(([^)]+)\)/, 'playable.play($1)\n        (playable as? AudioPlayer)?.emit(event: "onRemoteCommand", payload: ["action": "play"])')
+    );
   }
 
   // 3c. S'assurer que disableRemoteCommands et enableRemoteCommands utilisent removeTarget(nil) et activent les commandes
@@ -1198,6 +1159,14 @@ if (fs.existsSync(iosAudioPlayerPath)) {
     audioPlayer = audioPlayer.replace(
       'samplingEnabled = enabled\n    updateAudioTap()',
       'samplingEnabled = enabled\n    if !enabled {\n      audioProcessor?.sampleBufferCallback = nil\n    }\n    updateAudioTap()'
+    );
+  }
+
+  // 4h. Support des boutons Next / Previous sur l'écran verrouillé iOS (LockScreenPlayable)
+  if (!audioPlayer.includes('var supportsNextTrack: Bool')) {
+    audioPlayer = audioPlayer.replace(
+      /func setActiveForLockScreen\(_ active: Bool = true, metadata: Metadata\? = nil, options: LockScreenOptions\?\) \{/,
+      `var supportsNextTrack: Bool {\n    true\n  }\n\n  var supportsPreviousTrack: Bool {\n    true\n  }\n\n  func nextTrack() {\n    self.emit(event: "onRemoteCommand", payload: ["action": "next"])\n  }\n\n  func previousTrack() {\n    self.emit(event: "onRemoteCommand", payload: ["action": "previous"])\n  }\n\n  func setActiveForLockScreen(_ active: Bool = true, metadata: Metadata? = nil, options: LockScreenOptions?) {`
     );
   }
 

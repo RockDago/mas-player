@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { View, Text, PanResponder, Platform, StyleSheet } from 'react-native';
 import * as Haptics from 'expo-haptics';
 
@@ -165,11 +165,19 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
       >
         {/* Rail et remplissage : `pointerEvents: 'none'` pour que le pointeur
             atteigne toujours la zone tactile et non l'une de ces vues. */}
-        <View style={styles.rail}>
+        <View style={styles.railWrap}>
+          <View style={styles.rail}>
+            <View
+              style={[
+                styles.fill,
+                { width: `${playedRatio * 100}%`, backgroundColor: playedColor },
+              ]}
+            />
+          </View>
           <View
             style={[
-              styles.fill,
-              { width: `${playedRatio * 100}%`, backgroundColor: playedColor },
+              styles.thumb,
+              { left: `${playedRatio * 100}%` },
             ]}
           />
         </View>
@@ -198,23 +206,36 @@ const styles = StyleSheet.create({
       ? ({ cursor: 'pointer', userSelect: 'none', touchAction: 'none' } as object)
       : {}),
   },
+  railWrap: {
+    position: 'relative',
+    justifyContent: 'center',
+    pointerEvents: 'none',
+  },
   rail: {
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: 'rgba(15, 23, 42, 0.65)',
-    borderWidth: 0.5,
-    borderColor: 'rgba(255, 255, 255, 0.2)',
+    height: 3,
+    borderRadius: 1.5,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
     overflow: 'hidden',
     pointerEvents: 'none',
   },
   fill: {
     height: '100%',
-    borderRadius: 2,
+    borderRadius: 1.5,
+  },
+  thumb: {
+    position: 'absolute',
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    marginLeft: -6,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
     shadowColor: '#FFFFFF',
     shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.8,
-    shadowRadius: 6,
-    elevation: 4,
+    shadowOpacity: 0.7,
+    shadowRadius: 5,
+    elevation: 5,
   },
   timeRow: {
     flexDirection: 'row',
@@ -223,8 +244,8 @@ const styles = StyleSheet.create({
     pointerEvents: 'none',
   },
   timeText: {
-    color: '#8A9AA8',
-    fontSize: 13,
+    color: 'rgba(255, 255, 255, 0.55)',
+    fontSize: 12,
     fontVariant: ['tabular-nums'],
   },
 });
