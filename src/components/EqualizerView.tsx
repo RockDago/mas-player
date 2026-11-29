@@ -1634,7 +1634,7 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
           {/* Row 4: Large Centered Volume Rotary Knob */}
           <View style={styles.tab2VolumeArea}>
             <RotaryKnob
-              value={dsp.volume ?? systemVolume ?? 100}
+              value={systemVolume !== null ? systemVolume : (dsp.volume ?? 100)}
               min={0}
               max={100}
               step={1}
@@ -1642,8 +1642,13 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
               topIndicator
               defaultValue={100}
               readOnly={false}
-              arcColor={getUnifiedPercentColor(dsp.volume ?? systemVolume ?? 100)}
-              onChange={(val) => onUpdateDSP({ ...dsp, volume: val })}
+              arcColor={getUnifiedPercentColor(systemVolume !== null ? systemVolume : (dsp.volume ?? 100))}
+              onChange={(val) => {
+                if (systemVolume !== null) {
+                  playerManager.setSystemVolume(val);
+                }
+                onUpdateDSP({ ...dsp, volume: val });
+              }}
             />
             <Text style={styles.tab2KnobTitle}>
               {systemVolume !== null ? 'Volume appareil' : 'Volume'}
@@ -1652,12 +1657,12 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
               style={[
                 styles.tab2KnobValue,
                 {
-                  color: getUnifiedPercentColor(dsp.volume ?? systemVolume ?? 100),
+                  color: getUnifiedPercentColor(systemVolume !== null ? systemVolume : (dsp.volume ?? 100)),
                   fontSize: 14,
                 },
               ]}
             >
-              {Math.round(dsp.volume ?? systemVolume ?? 100)}%
+              {Math.round(systemVolume !== null ? systemVolume : (dsp.volume ?? 100))}%
             </Text>
             {systemVolume === null && (
               <Text style={styles.tab2KnobHint}>

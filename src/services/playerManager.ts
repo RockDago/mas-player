@@ -1,4 +1,5 @@
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
+import { requireOptionalNativeModule } from 'expo-modules-core';
 import {
   createAudioPlayer,
   setAudioModeAsync,
@@ -85,6 +86,9 @@ class UniversalPlayerManager {
   private remoteSub: { remove: () => void } | null = null;
   private playbackStatusSub: { remove: () => void } | null = null;
   private remoteCommandListeners = new Set<(action: RemoteCommandAction) => void>();
+  private webHeadsetClickCount = 0;
+  private webHeadsetClickTimer: ReturnType<typeof setTimeout> | null = null;
+  private webMediaKeyCleanup: (() => void) | null = null;
 
   // --- Détection de rythme -----------------------------------------
   /** Abonnement PCM natif, à retirer à chaque changement de piste. */
@@ -128,24 +132,117 @@ class UniversalPlayerManager {
    * app-locale, et l'UI affiche l'aide prévue pour ce cas.
    */
   private systemVolume: number | null = null;
-  private systemVolumeListeners = new Set<(volume: number) => void>();
+  private systemVolumeListeners = new Set<(volume: number | null) => void>();
+  private systemVolumeSub: { remove: () => void } | null = null;
+  private systemVolumeAppStateSub: { remove: () => void } | null = null;
+  private lastSystemVolumeWriteAt = 0;
 
-  /**
-   * Expose le volume système — aujourd'hui indéterminable, donc `null`.
-   *
-   * Renvoie une fonction de désabonnement. L'appelant garde son knob en
-   * attestation app-locale, sans crash ni faux positif.
-   */
-  subscribeSystemVolume(listener: (volume: number | null) => void): () => void {
-    // Aucun lecteur natif ne publie `AVAudioSession.outputVolume` : sans
-    // observation KVO, le volume système reste indéterminable partout. On
-    // annonce donc `null` sans condition, et l'appelant garde son knob en
-    // attestation app-locale — c'est le chemin qu'il sait déjà traiter.
-    this.systemVolume = null;
-    listener(null);
-    return () => {};
+  private getNativeSystemVolumeModule(): {
+    getSystemVolume?: () => number;
+    setSystemVolume?: (volumePercent: number) => void;
+    addListener?: (
+      eventName: string,
+      listener: (payload: { volume?: number }) => void
+    ) => { remove: () => void };
+  } | null {
+    if (Platform.OS === 'web') return null;
+    try {
+      return requireOptionalNativeModule('ExpoAudio');
+    } catch {
+      return null;
+    }
   }
 
+  private readNativeSystemVolume(): number | null {
+    const mod = this.getNativeSystemVolumeModule();
+    if (!mod || typeof mod.getSystemVolume !== 'function') return null;
+    try {
+      const raw = mod.getSystemVolume();
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+      return Math.round(Math.max(0, Math.min(100, raw)));
+    } catch {
+      return null;
+    }
+  }
+
+  private notifySystemVolume(volume: number | null) {
+    this.systemVolume = volume;
+    this.systemVolumeListeners.forEach((cb) => cb(volume));
+  }
+
+  private ensureSystemVolumeObservation() {
+    if (Platform.OS === 'web') return;
+    const mod = this.getNativeSystemVolumeModule();
+    if (!mod || typeof mod.getSystemVolume !== 'function') {
+      this.systemVolume = null;
+      return;
+    }
+    if (!this.systemVolumeSub && typeof mod.addListener === 'function') {
+      this.systemVolumeSub = mod.addListener('onSystemVolumeChange', (payload) => {
+        const raw = payload?.volume;
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) return;
+        if (Date.now() - this.lastSystemVolumeWriteAt < 180) return;
+        const clamped = Math.round(Math.max(0, Math.min(100, raw)));
+        if (clamped !== this.systemVolume) {
+          this.notifySystemVolume(clamped);
+        }
+      });
+    }
+    if (!this.systemVolumeAppStateSub) {
+      this.systemVolumeAppStateSub = AppState.addEventListener('change', (state) => {
+        if (state !== 'active') return;
+        const fresh = this.readNativeSystemVolume();
+        if (fresh !== null && fresh !== this.systemVolume) {
+          this.notifySystemVolume(fresh);
+        }
+      });
+    }
+  }
+
+  private teardownSystemVolumeObservation() {
+    if (this.systemVolumeSub) {
+      try { this.systemVolumeSub.remove(); } catch {}
+      this.systemVolumeSub = null;
+    }
+    if (this.systemVolumeAppStateSub) {
+      try { this.systemVolumeAppStateSub.remove(); } catch {}
+      this.systemVolumeAppStateSub = null;
+    }
+  }
+
+  subscribeSystemVolume(listener: (volume: number | null) => void): () => void {
+    if (Platform.OS === 'web') {
+      this.systemVolume = null;
+      listener(null);
+      return () => {};
+    }
+    this.systemVolumeListeners.add(listener);
+    this.ensureSystemVolumeObservation();
+    const initial = this.readNativeSystemVolume();
+    this.systemVolume = initial;
+    listener(initial);
+    return () => {
+      this.systemVolumeListeners.delete(listener);
+      if (this.systemVolumeListeners.size === 0) {
+        this.teardownSystemVolumeObservation();
+      }
+    };
+  }
+
+  setSystemVolume(volumePercent: number): boolean {
+    if (Platform.OS === 'web') return false;
+    const mod = this.getNativeSystemVolumeModule();
+    if (!mod || typeof mod.setSystemVolume !== 'function') return false;
+    const clamped = Math.round(Math.max(0, Math.min(100, volumePercent)));
+    this.lastSystemVolumeWriteAt = Date.now();
+    try {
+      mod.setSystemVolume(clamped);
+      this.notifySystemVolume(clamped);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   /** Dernier volume système connu, en pourcentage, ou `null` s'il est illisible. */
   getSystemVolume(): number | null {
     return this.systemVolume;
@@ -197,9 +294,9 @@ class UniversalPlayerManager {
         this.player.setActiveForLockScreen(
           true,
           {
-            title: targetMeta.title || 'MAS Player',
-            artist: targetMeta.artist || '',
-            albumTitle: targetMeta.album || '',
+            title: targetMeta.title?.trim() || 'MAS Player',
+            artist: targetMeta.artist?.trim() || targetMeta.album?.trim() || 'MAS Player',
+            albumTitle: targetMeta.album?.trim() || '',
             artworkUrl: validArtwork,
           },
           {
@@ -516,6 +613,9 @@ class UniversalPlayerManager {
     this.unsubscribeRemoteCommands();
     try {
       this.remoteSub = (player as any).addListener('onRemoteCommand', (payload: any) => {
+        if (payload?.source === 'headset' && !this.headsetSettings.headsetButtons) {
+          return;
+        }
         const action = payload?.action;
         if (action === 'next' || action === 'previous') {
           this.dispatchRemoteCommand(action);
@@ -530,6 +630,94 @@ class UniversalPlayerManager {
     } catch (err) {
       console.warn('Remote command subscription warning:', err);
     }
+  }
+
+  private cancelWebHeadsetClicks() {
+    if (this.webHeadsetClickTimer) {
+      clearTimeout(this.webHeadsetClickTimer);
+      this.webHeadsetClickTimer = null;
+    }
+    this.webHeadsetClickCount = 0;
+  }
+
+  private ensureWebMediaKeyListener() {
+    if (Platform.OS !== 'web' || this.webMediaKeyCleanup || typeof window === 'undefined') {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!this.headsetSettings.headsetButtons) return;
+      if (e.repeat) return;
+
+      const key = e.key;
+      if (key === 'MediaTrackNext') {
+        e.preventDefault();
+        this.cancelWebHeadsetClicks();
+        this.dispatchRemoteCommand('next');
+      } else if (key === 'MediaTrackPrevious') {
+        e.preventDefault();
+        this.cancelWebHeadsetClicks();
+        this.dispatchRemoteCommand('previous');
+      } else if (key === 'MediaPlay') {
+        e.preventDefault();
+        this.cancelWebHeadsetClicks();
+        this.play();
+        this.dispatchRemoteCommand('play');
+      } else if (key === 'MediaPause' || key === 'MediaStop') {
+        e.preventDefault();
+        this.cancelWebHeadsetClicks();
+        this.pause();
+        this.dispatchRemoteCommand('pause');
+      } else if (key === 'MediaPlayPause') {
+        e.preventDefault();
+        if (this.webHeadsetClickTimer) {
+          clearTimeout(this.webHeadsetClickTimer);
+          this.webHeadsetClickTimer = null;
+        }
+        this.webHeadsetClickCount += 1;
+
+        if (this.webHeadsetClickCount >= 3) {
+          this.webHeadsetClickCount = 0;
+          this.dispatchRemoteCommand('previous');
+          return;
+        }
+
+        this.webHeadsetClickTimer = setTimeout(() => {
+          const clicks = this.webHeadsetClickCount;
+          this.webHeadsetClickCount = 0;
+          this.webHeadsetClickTimer = null;
+          if (clicks === 1) {
+            const isCurrentlyPlaying = Boolean(this.webAudio && !this.webAudio.paused);
+            if (isCurrentlyPlaying) {
+              this.pause();
+              this.dispatchRemoteCommand('pause');
+            } else {
+              this.play();
+              this.dispatchRemoteCommand('play');
+            }
+          } else if (clicks === 2) {
+            this.dispatchRemoteCommand('next');
+          } else {
+            this.dispatchRemoteCommand('previous');
+          }
+        }, 400);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    this.webMediaKeyCleanup = () => {
+      window.removeEventListener('keydown', onKeyDown);
+      this.cancelWebHeadsetClicks();
+    };
+  }
+
+  private teardownWebMediaKeyListener() {
+    if (this.webMediaKeyCleanup) {
+      try {
+        this.webMediaKeyCleanup();
+      } catch (_) {}
+      this.webMediaKeyCleanup = null;
+    }
+    this.cancelWebHeadsetClicks();
   }
 
   private unsubscribePlaybackStatus() {
@@ -742,16 +930,18 @@ class UniversalPlayerManager {
       this.setVolume(this.currentVolume);
 
       // Intégration MediaSession pour la lecture arrière-plan / notification sur navigateur / Safari iOS
-      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && meta) {
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
         try {
-          navigator.mediaSession.metadata = new MediaMetadata({
-            title: meta.title || 'MAS Player',
-            artist: meta.artist || '',
-            album: meta.album || '',
-            artwork: meta.artwork
-              ? [{ src: meta.artwork, sizes: '512x512', type: 'image/png' }]
-              : [],
-          });
+          if (meta) {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: meta.title || 'MAS Player',
+              artist: meta.artist || '',
+              album: meta.album || '',
+              artwork: meta.artwork
+                ? [{ src: meta.artwork, sizes: '512x512', type: 'image/png' }]
+                : [],
+            });
+          }
 
           navigator.mediaSession.setActionHandler('play', () => {
             this.play();
@@ -776,6 +966,8 @@ class UniversalPlayerManager {
           console.warn('Web mediaSession error:', err);
         }
       }
+
+      this.ensureWebMediaKeyListener();
 
       if (initialPositionSeconds && initialPositionSeconds > 0) {
         const applySeek = () => {
@@ -1189,6 +1381,11 @@ class UniversalPlayerManager {
         this.webEngine.resume().catch(() => {});
       }
       this.webAudio.play().catch(() => {});
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'playing';
+        } catch (_) {}
+      }
     } else if (this.player) {
       this.player.play();
       // Même raison qu'après un seek : la reprise relance aussi le flux.
@@ -1209,6 +1406,11 @@ class UniversalPlayerManager {
     }
     if (Platform.OS === 'web' && this.webAudio) {
       this.webAudio.pause();
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.playbackState = 'paused';
+        } catch (_) {}
+      }
     } else if (this.player) {
       this.player.pause();
     }
@@ -1376,9 +1578,11 @@ class UniversalPlayerManager {
     beatStore.setPlaying(false);
     beatStore.setSource('none');
     beatStore.reset();
+    this.teardownSystemVolumeObservation();
     this.systemVolumeListeners.clear();
     this.systemVolume = null;
     this.unsubscribeRemoteCommands();
+    this.teardownWebMediaKeyListener();
     if (this.webAudio) {
       this.webAudio.pause();
       this.webAudio.src = '';

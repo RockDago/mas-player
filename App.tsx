@@ -202,6 +202,7 @@ function MainApp() {
     toneEnabled: true,
     limitEnabled: true,
   });
+  const [systemVolume, setSystemVolume] = useState<number | null>(null);
 
   // Verrou d'hydratation : empêche d'écraser les réglages sauvegardés par des valeurs
   // par défaut à 0 lors du premier rendu React au démarrage
@@ -254,9 +255,9 @@ hasTrackRef.current = hasTrack;
 
   // Sync volume and playback tempo with audio player
   useEffect(() => {
-    playerManager.setVolume(dsp.volume ?? 100);
+    playerManager.setVolume(systemVolume !== null ? 100 : (dsp.volume ?? 100));
     playerManager.setPlaybackRate(dsp.tempoEnabled ? (dsp.tempo ?? 1.0) : 1.0);
-  }, [dsp.volume, dsp.tempo, dsp.tempoEnabled]);
+  }, [dsp.volume, dsp.tempo, dsp.tempoEnabled, systemVolume]);
 
   // Pousse l'egaliseur vers le moteur natif.
   //
@@ -369,8 +370,10 @@ hasTrackRef.current = hasTrack;
         playerManager.updateSettings(savedSettings);
       }
       if (savedDsp) {
-        setDsp(savedDsp);
-        dspRef.current = savedDsp;
+        const liveSystemVol = playerManager.getSystemVolume();
+        const mergedDsp = liveSystemVol !== null ? { ...savedDsp, volume: liveSystemVol } : savedDsp;
+        setDsp(mergedDsp);
+        dspRef.current = mergedDsp;
       }
       if (savedCustomPresets && savedCustomPresets.length > 0) {
         setCustomPresets(savedCustomPresets);
@@ -909,14 +912,9 @@ hasTrackRef.current = hasTrack;
   };
 
   /**
-   * Volume système iOS (boutons de l'appareil).
-   *
-   * Reste `null` partout où il est illisible — c'est-à-dire partout sauf iOS
-   * natif : aucun navigateur n'expose le volume du système. Dans ce cas le knob
-   * redevient une attestation app-locale et l'interface le dit, plutôt que de
-   * laisser croire à une synchronisation qui n'existe pas.
+   * Volume système de l'appareil (Android & iOS).
+   * Reste `null` sur web où aucun navigateur n'expose le volume du système.
    */
-  const [systemVolume, setSystemVolume] = useState<number | null>(null);
 
   useEffect(() => {
     const unsubscribe = playerManager.subscribeSystemVolume((vol) => {
