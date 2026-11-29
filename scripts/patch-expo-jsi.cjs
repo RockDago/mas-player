@@ -118,13 +118,86 @@ if (fs.existsSync(conversionsPath)) {
       throw TooManyArgumentsException((count: array.count, limit: 16))`;
 
     content = content.replace(oldCase10, newCases);
-    fs.writeFileSync(conversionsPath, content, 'utf8');
+  fs.writeFileSync(conversionsPath, content, 'utf8');
     console.log('[patch-expo-jsi] Successfully patched Conversions.swift (tuple limit extended to 16)');
   } else {
     console.log('[patch-expo-jsi] Conversions.swift already patched.');
   }
 } else {
   console.log('[patch-expo-jsi] Conversions.swift not found, skipping.');
+}
+
+// 4. Patch JavaScriptObject.swift (fixes sending 'slot' risks causing data races in withEncodedValue)
+const jsObjectPath = path.resolve(__dirname, '../node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/Values/JavaScriptObject.swift');
+if (fs.existsSync(jsObjectPath)) {
+  let content = fs.readFileSync(jsObjectPath, 'utf8');
+  if (content.includes('let slotBits = Int(bitPattern: slot)')) {
+    console.log('[patch-expo-jsi] JavaScriptObject.swift already patched.');
+  } else if (content.includes('nonisolated(unsafe) let slot = buffer.baseAddress!')) {
+    const updated = content.replace(
+      /nonisolated\(unsafe\) let slot = buffer\.baseAddress!\r?\n(\s*)expo\.emplaceUndefined\(slot\)\r?\n(\s*)defer \{\r?\n\s*expo\.destroyValues\(slot, 1\)\r?\n\s*\}\r?\n(\s*)\/\/ The runtime can't be deallocated during a call on its JavaScript thread, so it's borrowed without\r?\n(\s*)\/\/ a retain\.\r?\n(\s*)try runtime\._withUnsafeGuaranteedRef \{ runtime in\r?\n(\s*)try JavaScriptActor\.assumeIsolated \{\r?\n(\s*)try encode\(JavaScriptValue\.Slot\(slot\), runtime\)/,
+      `let slot = buffer.baseAddress!\n$1let slotBits = Int(bitPattern: slot)\n$1expo.emplaceUndefined(slot)\n$2defer {\n$2  expo.destroyValues(slot, 1)\n$2}\n$3// The runtime can't be deallocated during a call on its JavaScript thread, so it's borrowed without\n$4// a retain.\n$5try runtime._withUnsafeGuaranteedRef { runtime in\n$6try JavaScriptActor.assumeIsolated {\n$7try encode(JavaScriptValue.Slot(UnsafeMutablePointer<facebook.jsi.Value>(bitPattern: slotBits)!), runtime)`
+    );
+    if (updated === content) {
+      console.error('[patch-expo-jsi] ERROR: JavaScriptObject.swift anchor did not match!');
+      process.exit(1);
+    }
+    fs.writeFileSync(jsObjectPath, updated, 'utf8');
+    console.log('[patch-expo-jsi] Successfully patched JavaScriptObject.swift');
+  } else {
+    console.error('[patch-expo-jsi] ERROR: JavaScriptObject.swift has unexpected contents!');
+    process.exit(1);
+  }
+} else {
+  console.log('[patch-expo-jsi] JavaScriptObject.swift not found, skipping.');
+}
+
+// 5. Patch JavaScriptFunction.swift (fixes sending 'arguments'/'result' risks causing data races)
+const jsFunctionPath = path.resolve(__dirname, '../node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/Values/JavaScriptFunction.swift');
+if (fs.existsSync(jsFunctionPath)) {
+  let content = fs.readFileSync(jsFunctionPath, 'utf8');
+  if (content.includes('let argumentsBits = Int(bitPattern: arguments)')) {
+    console.log('[patch-expo-jsi] JavaScriptFunction.swift already patched.');
+  } else if (content.includes('nonisolated(unsafe) let arguments = storage.baseAddress!')) {
+    const updated = content.replace(
+      /nonisolated\(unsafe\) let arguments = storage\.baseAddress!\r?\n(\s*)nonisolated\(unsafe\) let result = arguments \+ argumentCount\r?\n(\s*)for index in 0\.\.\.argumentCount \{\r?\n\s*expo\.emplaceUndefined\(arguments \+ index\)\r?\n\s*\}\r?\n\s*defer \{\r?\n\s*expo\.destroyValues\(arguments, argumentCount \+ 1\)\r?\n\s*\}\r?\n\s*try JavaScriptActor\.assumeIsolated \{\r?\n(\s*)try emplacing\(JavaScriptValuesBuffer\(runtime, start: arguments, count: argumentCount\), runtime\)\r?\n\s*\}\r?\n\s*try throwCppErrorUnlessSucceeded\(\r?\n\s*expo\.callFunctionInto\(runtime\.pointee, pointee, arguments, argumentCount, result\)\r?\n\s*\)\r?\n\s*try JavaScriptActor\.assumeIsolated \{\r?\n(\s*)try withResult\(JavaScriptUnownedValue\(runtime\.pointee, result\), runtime\)/,
+      `let arguments = storage.baseAddress!\n$1let result = arguments + argumentCount\n$1let argumentsBits = Int(bitPattern: arguments)\n$1let resultBits = Int(bitPattern: result)\n$2for index in 0...argumentCount {\n$2  expo.emplaceUndefined(arguments + index)\n$2}\n$2defer {\n$2  expo.destroyValues(arguments, argumentCount + 1)\n$2}\n$2try JavaScriptActor.assumeIsolated {\n$3try emplacing(JavaScriptValuesBuffer(runtime, start: UnsafeMutablePointer<facebook.jsi.Value>(bitPattern: argumentsBits)!, count: argumentCount), runtime)\n$2}\n$2try throwCppErrorUnlessSucceeded(\n$2  expo.callFunctionInto(runtime.pointee, pointee, arguments, argumentCount, result)\n$2)\n$2try JavaScriptActor.assumeIsolated {\n$4try withResult(JavaScriptUnownedValue(runtime.pointee, UnsafeMutablePointer<facebook.jsi.Value>(bitPattern: resultBits)!), runtime)`
+    );
+    if (updated === content) {
+      console.error('[patch-expo-jsi] ERROR: JavaScriptFunction.swift anchor did not match!');
+      process.exit(1);
+    }
+    fs.writeFileSync(jsFunctionPath, updated, 'utf8');
+    console.log('[patch-expo-jsi] Successfully patched JavaScriptFunction.swift');
+  } else {
+    console.log('[patch-expo-jsi] JavaScriptFunction.swift pattern not present, skipping.');
+  }
+} else {
+  console.log('[patch-expo-jsi] JavaScriptFunction.swift not found, skipping.');
+}
+
+// 6. Patch JavaScriptCodable+Containers.swift (fixes sending 'base' risks causing data races)
+const jsCodableContainersPath = path.resolve(__dirname, '../node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Coding/JavaScriptCodable+Containers.swift');
+if (fs.existsSync(jsCodableContainersPath)) {
+  let content = fs.readFileSync(jsCodableContainersPath, 'utf8');
+  if (content.includes('let baseBits = Int(bitPattern: base)')) {
+    console.log('[patch-expo-jsi] JavaScriptCodable+Containers.swift already patched.');
+  } else if (content.includes('nonisolated(unsafe) let base = buffer.baseAddress')) {
+    const updated = content.replace(
+      /nonisolated\(unsafe\) let base = buffer\.baseAddress\r?\n(\s*)nonisolated\(unsafe\) var initialized = 0\r?\n(\s*)\/\/ Also when `Element\.decode` throws, so the elements decoded so far are deinitialized\.\r?\n(\s*)defer \{\r?\n\s*initializedCount = initialized\r?\n\s*\}\r?\n\s*try JavaScriptActor\.assumeIsolated \{\r?\n(\s*)try array\.forEachUnowned\(count: count\) \{ element in\r?\n(\s*)\(base\.unsafelyUnwrapped \+ initialized\)\.initialize\(to: try Element\.decode\(element, in: runtime\)\)/,
+      `let base = buffer.baseAddress\n$1let baseBits = Int(bitPattern: base)\n$1nonisolated(unsafe) var initialized = 0\n$2// Also when \`Element.decode\` throws, so the elements decoded so far are deinitialized.\n$3defer {\n$3  initializedCount = initialized\n$3}\n$3try JavaScriptActor.assumeIsolated {\n$4let isolatedBase = UnsafeMutablePointer<Element>(bitPattern: baseBits)\n$4try array.forEachUnowned(count: count) { element in\n$5(isolatedBase.unsafelyUnwrapped + initialized).initialize(to: try Element.decode(element, in: runtime))`
+    );
+    if (updated === content) {
+      console.error('[patch-expo-jsi] ERROR: JavaScriptCodable+Containers.swift anchor did not match!');
+      process.exit(1);
+    }
+    fs.writeFileSync(jsCodableContainersPath, updated, 'utf8');
+    console.log('[patch-expo-jsi] Successfully patched JavaScriptCodable+Containers.swift');
+  } else {
+    console.log('[patch-expo-jsi] JavaScriptCodable+Containers.swift pattern not present, skipping.');
+  }
+} else {
+  console.log('[patch-expo-jsi] JavaScriptCodable+Containers.swift not found, skipping.');
 }
 
 console.log('[patch-expo-jsi] Finished patching.');
