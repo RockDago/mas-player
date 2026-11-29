@@ -7,6 +7,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { GLView, ExpoWebGLRenderingContext } from 'expo-gl';
+import Svg, { Text as SvgText } from 'react-native-svg';
 import { beatStore } from '../services/beatStore';
 import { Track } from '../types/audio';
 
@@ -78,60 +79,68 @@ float fb(vec2 p) {
 }
 
 vec3 palette(float a) {
-  float white = smoothstep(.05, .8, cos(a));
-  return mix(vec3(1., .22, .008), vec3(1., .82, .77), white);
+  float white = smoothstep(-.15, .65, cos(a - .35));
+  return mix(vec3(1., .19, .006), vec3(1., .88, .80), white);
 }
 
+const float coreRadius = .225;
+const vec3 coreColor = vec3(.012, .008, .009);
+
 float radius(float a) {
-  return .275 + energy * .016 + shape * (
-    .038 * sin(a * 5. + t * .95) +
-    .019 * sin(a * 7. - t * 1.4) +
-    .012 * sin(a * 3. + t * .7)
-  );
+  float petals = sin(a * 6. + t * .9) + .38 * sin(a * 3. - t * .65);
+  float teeth = sin(a * 23. + 2. * sin(a * 7. + t));
+  return coreRadius + bass * .029 + shape * (.036 + .011 * mid) * (.7 + .5 * petals)
+       + impact * (.012 + .007 * teeth + .005 * sin(a * 41. - t * 3.));
 }
 
 vec3 ring(vec2 p) {
   float r = length(p), a = atan(p.y, p.x), d = r - radius(a);
   vec3 col = palette(a);
   float hot = .25 + .75 * pow(.5 + .5 * sin(a * 4. + .8), 5.);
-  float line = exp(-abs(d) * 1200.);
+  float pixel = 1. / min(res.x, res.y);
+  float line = 1. - smoothstep(.0007, .0017 + pixel, abs(d));
   float glow = exp(-abs(d) * 155.);
   vec3 c = col * (line * (.6 + hot * 1.9) + glow * (.07 + hot * .45));
   c += vec3(1., .93, .8) * line * hot * .65;
 
-  if (d > -.006 && d < .38 && flame > .008) {
+  float fire = max(flame, burst);
+  if (d > -.006 && d < .49 && fire > .008) {
     vec2 u = vec2(cos(a), sin(a));
     float lobes = pow(.5 + .5 * sin(a * 5. + .5 * sin(a * 3.) + t * .7), 2.);
-    float len = (.04 + .20 * lobes + .10 * burst) * flame + .13 * burst;
+    float sides = .4 + .6 * abs(u.x);
+    float len = (.057 + .235 * lobes) * flame * sides
+              + burst * (.07 + .12 * noise(u * 13. + t));
     float z = max(0., d) / max(.001, len);
-    if (z < 1.3) {
+    if (z < 1.) {
       vec2 q = u * 5.5 + vec2(z * 2.0, -t * .42);
       float n = fb(q);
       float bend = fb(u * 3.3 + vec2(z * 1.8, t * .26));
-      float ribbon = sin(a * 15. + z * 7. + bend * 8. - t * 1.5);
+      float ribbon = sin(a * 15. + z * 7. + bend * 8. - t * 1.5 + sin(z * 4. + a * 3.));
       float folds = pow(max(0., 1. - abs(ribbon)), 7.);
       float fine = pow(max(0., 1. - abs(sin(a * 27. - z * 10. + n * 9. + t * 1.1))), 13.);
-      float envelope = pow(max(0., 1. - z), 1.4) * smoothstep(-.007, .012, d);
+      float envelope = (1. - z) * smoothstep(-.007, .012, d);
       float body = smoothstep(.27, .76, n) * envelope;
       float fil = (folds * .85 + fine * .35) * body;
-      float heat = (body * .48 + fil * 2.3) * flame;
+      float heat = (body * .78 + fil * 4.6) * fire;
       c += col * heat * 1.8 + vec3(1., .75, .39) * pow(fil, 2.) * 2.;
       c += col * exp(-abs(d) * 17.) * body * .23;
 
-      float ray = pow(max(0., sin(a * 67. + sin(a * 13.) * 4.)), 40.);
-      c += col * ray * burst * exp(-z * 2.5) * smoothstep(.0, .04, d) * .85;
+      float ray = pow(max(0., sin(a * 67. + sin(a * 13.) * 4. + (bend - .5) * z * 3.)), 32.);
+      c += col * ray * burst * envelope * smoothstep(.0, .04, d) * (1.25 + high);
     }
   }
-  return c;
+  return c * smoothstep(coreRadius, coreRadius + pixel, r);
 }
 
 void main() {
-  vec2 p = (gl_FragCoord.xy - res * .5) / res.y;
-  p.y += .035;
+  vec2 p = (gl_FragCoord.xy - res * .5) / min(res.x, res.y);
+  p.y -= .025;
   float r = length(p);
-  float a = atan(p.y, p.x);
-  float rad = radius(a);
-  float outsideOrb = smoothstep(rad - .006, rad + .012, r);
+  if (r <= coreRadius) {
+    gl_FragColor = vec4(coreColor, 1.);
+    return;
+  }
+  float outsideOrb = smoothstep(coreRadius, coreRadius + 1. / min(res.x, res.y), r);
 
   vec3 c = vec3(0.0);
   float cloud = fb(p * 5. + vec2(8.1, 2.4));
@@ -139,7 +148,7 @@ void main() {
   float haze = smoothstep(.38, .77, cloud * .75 + detail * .25);
   float outer = smoothstep(.25, .43, r) * outsideOrb;
   float ambient = exp(-abs(r - .46) * 3.);
-  c += vec3(.19, .037, .009) * haze * outer * ambient * (.65 + energy * 1.3);
+  c += vec3(.16, .032, .009) * haze * outer * ambient * (.6 + energy * 1.1);
 
   float smoke = smoothstep(.40, .76, fb(vec2(p.x * 5., p.y * 13.) + 3.)) * exp(-pow((p.y + .35) * 9., 2.));
   c += vec3(.095, .068, .055) * smoke * (.8 + flame * .7) * outsideOrb;
@@ -150,15 +159,15 @@ void main() {
     float depth = floorY - p.y;
     vec2 v = vec2(
       p.x * (1. + depth * .65) + (.008 + .032 * depth) * sin(depth * 320. + sin(p.x * 21.) * 4.),
-      floorY + depth * 3.3
+      floorY + depth * 4.4
     );
     vec3 reflection = ring(v);
     float ripple = .2 + .8 * pow(.5 + .5 * sin(depth * 470. + noise(vec2(p.x * 18., depth * 38.)) * 6.), 4.);
-    c += reflection * ripple * exp(-depth * 7.) * .60;
+    c += reflection * ripple * exp(-depth * 6.) * (.85 + .35 * bass);
     c += vec3(.09, .025, .009) * noise(vec2(p.x * 12., depth * 180.)) * exp(-depth * 9.) * .18;
   }
 
-  vec2 grid = p * 105.;
+  vec2 grid = p * 105. - vec2(.32, 1.2) * t;
   vec2 cell = floor(grid);
   vec2 f = fract(grid) - vec2(hash(cell), hash(cell + 7.));
   float spark = exp(-dot(f, f) * 120.) * step(.975, hash(cell + 19.)) * outer;
@@ -171,12 +180,10 @@ void main() {
 
   // Fondu doux aux bords + centre 100% transparent à l'intérieur du cercle
   vec2 uv = gl_FragCoord.xy / res;
-  float edgeFade = smoothstep(0.0, 0.12, uv.x) * smoothstep(1.0, 0.88, uv.x) *
-                   smoothstep(0.0, 0.12, uv.y) * smoothstep(1.0, 0.88, uv.y);
-  float luma = max(outCol.r, max(outCol.g, outCol.b));
-  float alpha = clamp(luma * 2.2, 0.0, 1.0) * edgeFade;
-
-  gl_FragColor = vec4(outCol * edgeFade, alpha);
+  vec2 edge = min(uv, 1. - uv);
+  float edgeFade = smoothstep(0., .06, min(edge.x, edge.y));
+  vec3 backdrop = mix(coreColor, vec3(.030, .012, .009), outsideOrb);
+  gl_FragColor = vec4((backdrop + outCol) * edgeFade, edgeFade);
 }
 `;
 
@@ -385,21 +392,22 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
       let F = 0;
       let P = 0;
 
-      if (playing) {
+      if (playing && Date.now() - beatStore.lastPushAtMs < 300) {
         B = clamp01(spec.bass * gain);
         M = clamp01(spec.vocal * gain);
         H = clamp01(spec.treble * gain);
-        E = clamp01((beat.energy * 0.75 + B * 0.35) * gain);
+        E = clamp01(beat.energy * gain * .45 + B * .35 + M * .22 + H * .08);
 
         if (lastBeatCount !== -1 && beat.beatCount > lastBeatCount) {
           localBeat = clamp01(E * 0.65 + B * 0.55);
         }
         lastBeatCount = beat.beatCount;
 
-        localBeat = Math.max(localBeat * Math.exp(-dt * 5), beat.pulse * 0.9);
+        localBeat = Math.max(localBeat * Math.exp(-dt * 6), beat.pulse * clamp01(B + E),
+          clamp01((B - b - .075) * 2.2));
         P = clamp01(localBeat);
-        S = clamp01(E * 1.5);
-        F = clamp01((B * 0.75 + E * 0.45 - 0.14) * 1.35);
+        S = clamp01(E * 1.3 + M * .22);
+        F = clamp01((B * .85 + E * .35 - .24) * 1.65);
       } else {
         localBeat = 0;
         lastBeatCount = beat.beatCount;
@@ -412,10 +420,6 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
       m = smoothExp(m, M, dt);
       h = smoothExp(h, H, dt);
       blast = smoothExp(blast, P, dt, 45, 12);
-
-      if (e < 0.002 && E === 0) {
-        e = s = f = blast = 0;
-      }
 
       phase += dt * (0.25 + e * 1.6);
 
@@ -524,11 +528,25 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
           onContextCreate={handleNativeContextCreate}
         />
       )}
+      <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.wordmark,
+        { transform: [{ translateY: -Math.min(width, height) * .025 }] }]}>
+        <Svg width={Math.min(width, height) * .27} height={Math.min(width, height) * .13}
+          viewBox="0 0 106 48" accessible={false}>
+          <SvgText x="7" y="28" fill="#24140e" stroke="#c38759" strokeWidth=".9"
+            fontSize="34" fontWeight="900" fontStyle="italic" letterSpacing="2">MAS</SvgText>
+          <SvgText x="36" y="42" fill="#aa7958" fontSize="13" fontWeight="700"
+            fontStyle="italic" letterSpacing="3">MUSIC</SvgText>
+        </Svg>
+      </View>
     </View>
   );
 };
 
 const styles = StyleSheet.create({
+  wordmark: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   container: {
     width: '100%',
     position: 'relative',
