@@ -72,13 +72,28 @@ struct MASAudioDSPState {
   double damping;
   double reverbMix;
   
-  // Delay lines for basic reverb (Comb filters)
+  // Delay lines for basic reverb (Comb filters + 12ms pre-delay)
   double dampStateL[4];
   double dampStateR[4];
   DelayLine combsL[4];
   DelayLine combsR[4];
   DelayLine allpassesL[2];
   DelayLine allpassesR[2];
+  DelayLine preDelayL;
+  DelayLine preDelayR;
+  BOOL wasReverbEnabled;
+
+  // High-pass 1er ordre sur le canal Side (basses centrees mono facon Atmos)
+  double sideHpLastX;
+  double sideHpLastY;
+  double sideHpCoeff;
+
+  // High-pass 1er ordre a l'entree de la reverb (evite le grave boueux)
+  double revHpLastXL;
+  double revHpLastYL;
+  double revHpLastXR;
+  double revHpLastYR;
+  double revHpCoeff;
 };
 
 static void DelayLineInit(DelayLine *dl, int length) {
@@ -120,7 +135,7 @@ static void MASAudioDSPUpdateCoefficients(MASAudioDSPState *state) {
     const double frequency = fmin(MASAudioDSPFrequencies[index], sampleRate * 0.49);
     const double amplitude = pow(10.0, state->gains[index] / 40.0);
     const double omega = 2.0 * M_PI * frequency / sampleRate;
-    const double alpha = sin(omega) / (2.0 * 1.41421356237); // Q=0.707
+    const double alpha = sin(omega) / (2.0 * 1.41421356237); // Q=sqrt(2) (1 octave bandwidth)
     const double cosine = cos(omega);
     const double a0 = 1.0 + alpha / amplitude;
     
@@ -130,6 +145,21 @@ static void MASAudioDSPUpdateCoefficients(MASAudioDSPState *state) {
     state->filters[index].a1 = (-2.0 * cosine) / a0;
     state->filters[index].a2 = (1.0 - alpha / amplitude) / a0;
   }
+}
+
+static void DelayLineClear(DelayLine *dl) {
+    if (dl->allocated && dl->buffer && dl->length > 0) {
+        memset(dl->buffer, 0, (size_t)dl->length * sizeof(double));
+    }
+    dl->index = 0;
+}
+
+static double DelayLineProcessPreDelay(DelayLine *dl, double input) {
+    if (!dl->allocated || dl->length <= 0) return input;
+    double out = dl->buffer[dl->index];
+    dl->buffer[dl->index] = input;
+    dl->index = (dl->index + 1) % dl->length;
+    return out;
 }
 
 static void MASAudioDSPConfigureReverb(MASAudioDSPState *state) {
@@ -143,6 +173,20 @@ static void MASAudioDSPConfigureReverb(MASAudioDSPState *state) {
     DelayLineInit(left, (int)lround(lengths[i] * scale));
     DelayLineInit(right, (int)lround((lengths[i] + 23) * scale));
   }
+  DelayLineFree(&state->preDelayL);
+  DelayLineFree(&state->preDelayR);
+  int preDelaySamples = (int)lround(state->sampleRate * 0.012);
+  DelayLineInit(&state->preDelayL, preDelaySamples > 0 ? preDelaySamples : 1);
+  DelayLineInit(&state->preDelayR, preDelaySamples > 0 ? preDelaySamples : 1);
+
+  double safeRate = fmax(8000.0, state->sampleRate);
+  state->sideHpCoeff = exp(-2.0 * M_PI * 150.0 / safeRate);
+  state->revHpCoeff = exp(-2.0 * M_PI * 180.0 / safeRate);
+  state->sideHpLastX = 0.0; state->sideHpLastY = 0.0;
+  state->revHpLastXL = 0.0; state->revHpLastYL = 0.0;
+  state->revHpLastXR = 0.0; state->revHpLastYR = 0.0;
+  state->wasReverbEnabled = NO;
+
   memset(state->dampStateL, 0, sizeof(state->dampStateL));
   memset(state->dampStateR, 0, sizeof(state->dampStateR));
 }
@@ -163,6 +207,8 @@ void MASAudioDSPDestroy(MASAudioDSPState *state) {
   if (state) {
     for (int i=0; i<4; i++) { DelayLineFree(&state->combsL[i]); DelayLineFree(&state->combsR[i]); }
     for (int i=0; i<2; i++) { DelayLineFree(&state->allpassesL[i]); DelayLineFree(&state->allpassesR[i]); }
+    DelayLineFree(&state->preDelayL);
+    DelayLineFree(&state->preDelayR);
     free(state);
   }
 }
@@ -212,9 +258,13 @@ void MASAudioDSPSetSampleRate(MASAudioDSPState *state, double sampleRate) {
 static double MASAudioDSPFilterSample(MASAudioDSPState *state, NSUInteger channel, double sample) {
   double output = sample;
   for (NSUInteger i = 0; i < MASAudioDSPBandCount; i++) {
-    if (state->gains[i] == 0.0) continue;
-    MASAudioDSPBiquad *f = &state->filters[i];
     MASAudioDSPBiquad *s = &state->channelStates[channel][i];
+    if (state->gains[i] == 0.0) {
+      s->z1 = 0.0;
+      s->z2 = 0.0;
+      continue;
+    }
+    MASAudioDSPBiquad *f = &state->filters[i];
     double out = (f->b0 * output) + s->z1;
     s->z1 = (f->b1 * output) - (f->a1 * out) + s->z2;
     s->z2 = (f->b2 * output) - (f->a2 * out);
@@ -244,6 +294,23 @@ void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MA
   double stereo = state->stereoExpansion;
   BOOL limit = state->limitEnabled;
   BOOL reverb = state->reverbEnabled;
+  if (reverb && !state->wasReverbEnabled) {
+    for (int c = 0; c < 4; c++) {
+      DelayLineClear(&state->combsL[c]);
+      DelayLineClear(&state->combsR[c]);
+    }
+    for (int a = 0; a < 2; a++) {
+      DelayLineClear(&state->allpassesL[a]);
+      DelayLineClear(&state->allpassesR[a]);
+    }
+    DelayLineClear(&state->preDelayL);
+    DelayLineClear(&state->preDelayR);
+    memset(state->dampStateL, 0, sizeof(state->dampStateL));
+    memset(state->dampStateR, 0, sizeof(state->dampStateR));
+    state->revHpLastXL = 0.0; state->revHpLastYL = 0.0;
+    state->revHpLastXR = 0.0; state->revHpLastYR = 0.0;
+  }
+  state->wasReverbEnabled = reverb;
   
   // Loi de duree : le knob pilote un RT60 de 0,30 s a 4,00 s (cf.
   // `reverbRt60Seconds` dans src/constants/presets.ts, la meme loi que
@@ -318,11 +385,20 @@ void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MA
         r = MASAudioDSPFilterSample(state, 1, r);
       }
 
-      // Stereo Expansion (Mid-Side)
+      // Stereo Expansion (Mid-Side avec basses centrees mono facon Atmos)
       if (stereo != 0.0) {
           double m = (l + r) * 0.5;
-          double s = (l - r) * 0.5;
-          s *= (1.0 + stereo);
+          double sRaw = (l - r) * 0.5;
+          double s;
+          if (stereo > 0.0) {
+              double sHigh = state->sideHpCoeff * (state->sideHpLastY + sRaw - state->sideHpLastX);
+              state->sideHpLastX = sRaw;
+              state->sideHpLastY = sHigh;
+              double sLow = sRaw - sHigh;
+              s = sLow + sHigh * (1.0 + stereo);
+          } else {
+              s = sRaw * (1.0 + stereo);
+          }
           l = m + s;
           r = m - s;
       }
@@ -331,12 +407,20 @@ void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MA
       l *= balL;
       r *= balR;
 
-      // Reverb (Simple Freeverb)
+      // Reverb (Freeverb + HPF 180 Hz + pre-delay 12 ms)
       if (reverb) {
+          double hpL = state->revHpCoeff * (state->revHpLastYL + l - state->revHpLastXL);
+          state->revHpLastXL = l; state->revHpLastYL = hpL;
+          double hpR = state->revHpCoeff * (state->revHpLastYR + r - state->revHpLastXR);
+          state->revHpLastXR = r; state->revHpLastYR = hpR;
+
+          double pdL = DelayLineProcessPreDelay(&state->preDelayL, hpL);
+          double pdR = DelayLineProcessPreDelay(&state->preDelayR, hpR);
+
           double outL = 0, outR = 0;
           for (int c=0; c<4; c++) {
-              outL += DelayLineProcessComb(&state->combsL[c], l, roomSize, damp, &state->dampStateL[c]);
-              outR += DelayLineProcessComb(&state->combsR[c], r, roomSize, damp, &state->dampStateR[c]);
+              outL += DelayLineProcessComb(&state->combsL[c], pdL, roomSize, damp, &state->dampStateL[c]);
+              outR += DelayLineProcessComb(&state->combsR[c], pdR, roomSize, damp, &state->dampStateR[c]);
           }
           // Normalisation du wet : voir MASAudioDSPCombNormalization. Elle
           // borne le gain du reseau de peignes, que la somme des 4 laissait
@@ -391,8 +475,17 @@ void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MA
 
         if (stereo != 0.0) {
             double m = (l + r) * 0.5;
-            double s = (l - r) * 0.5;
-            s *= (1.0 + stereo);
+            double sRaw = (l - r) * 0.5;
+            double s;
+            if (stereo > 0.0) {
+                double sHigh = state->sideHpCoeff * (state->sideHpLastY + sRaw - state->sideHpLastX);
+                state->sideHpLastX = sRaw;
+                state->sideHpLastY = sHigh;
+                double sLow = sRaw - sHigh;
+                s = sLow + sHigh * (1.0 + stereo);
+            } else {
+                s = sRaw * (1.0 + stereo);
+            }
             l = m + s;
             r = m - s;
         }
@@ -401,10 +494,18 @@ void MASAudioDSPProcess(MASAudioDSPState *state, AudioBufferList *bufferList, MA
         r *= balR;
 
         if (reverb) {
+            double hpL = state->revHpCoeff * (state->revHpLastYL + l - state->revHpLastXL);
+            state->revHpLastXL = l; state->revHpLastYL = hpL;
+            double hpR = state->revHpCoeff * (state->revHpLastYR + r - state->revHpLastXR);
+            state->revHpLastXR = r; state->revHpLastYR = hpR;
+
+            double pdL = DelayLineProcessPreDelay(&state->preDelayL, hpL);
+            double pdR = DelayLineProcessPreDelay(&state->preDelayR, hpR);
+
             double outL = 0, outR = 0;
             for (int c=0; c<4; c++) {
-                outL += DelayLineProcessComb(&state->combsL[c], l, roomSize, damp, &state->dampStateL[c]);
-                outR += DelayLineProcessComb(&state->combsR[c], r, roomSize, damp, &state->dampStateR[c]);
+                outL += DelayLineProcessComb(&state->combsL[c], pdL, roomSize, damp, &state->dampStateL[c]);
+                outR += DelayLineProcessComb(&state->combsR[c], pdR, roomSize, damp, &state->dampStateR[c]);
             }
             outL *= MASAudioDSPCombNormalization;
             outR *= MASAudioDSPCombNormalization;

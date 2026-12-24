@@ -55,6 +55,7 @@ import androidx.media3.session.MediaStyleNotificationHelper
 import androidx.media3.session.SessionCommand
 import expo.modules.audio.AudioLockScreenOptions
 import expo.modules.audio.AudioPlayer
+import expo.modules.audio.LockScreenPlayable
 import expo.modules.audio.Metadata
 import expo.modules.audio.getPlaybackServiceErrorMessage
 import expo.modules.kotlin.AppContext
@@ -494,14 +495,15 @@ class AudioControlsService : MediaSessionService() {
   }
 
   private fun clearSessionInternal() {
-    currentPlayer?.isActiveForLockScreen = false
+    val previousPlayer = currentPlayer
+    previousPlayer?.isActiveForLockScreen = false
     removePlayerListener()
     currentPlayer = null
     currentMetadata = null
     mediaSession?.release()
     mediaSession = null
     sessionMetadataPlayer = null
-    currentPlayer?.assignBasicMediaSession()
+    previousPlayer?.assignBasicMediaSession()
   }
 
   override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
@@ -518,6 +520,24 @@ class AudioControlsService : MediaSessionService() {
     if (!isPlaying) {
       stopSelf()
     }
+  }
+
+  fun setPlayableMetadata(playable: LockScreenPlayable, metadata: Metadata?) {
+    val player = playable as? AudioPlayer ?: return
+    updateMetadataInternal(player, metadata)
+  }
+
+  fun setPlayableOptions(
+    playable: LockScreenPlayable,
+    metadata: Metadata?,
+    options: AudioLockScreenOptions?
+  ) {
+    val player = playable as? AudioPlayer ?: return
+    setPlayerOptions(player, metadata, options)
+  }
+
+  fun unregisterPlayable() {
+    clearSessionInternal()
   }
 
   fun setPlayerMetadata(player: AudioPlayer, metadata: Metadata?) {
@@ -698,6 +718,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 
 @OptIn(UnstableApi::class)
@@ -879,19 +900,23 @@ class AudioMediaSessionCallback : MediaSession.Callback {
     when (command.customAction) {
       AudioControlsService.ACTION_SEEK_FORWARD -> {
         session.player.seekTo(session.player.currentPosition + AudioControlsService.SEEK_INTERVAL_MS)
+        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
       }
       AudioControlsService.ACTION_SEEK_BACKWARD -> {
         session.player.seekTo(session.player.currentPosition - AudioControlsService.SEEK_INTERVAL_MS)
+        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
       }
       AudioControlsService.ACTION_PREVIOUS -> {
         try {
-          AudioControlsService.activeService?.currentPlayer?.notifyRemoteCommand("previous")
+          AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("previous")
         } catch (_: Exception) {}
+        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
       }
       AudioControlsService.ACTION_NEXT -> {
         try {
-          AudioControlsService.activeService?.currentPlayer?.notifyRemoteCommand("next")
+          AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("next")
         } catch (_: Exception) {}
+        return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
       }
     }
     return super.onCustomCommand(session, controller, command, args)
@@ -906,14 +931,14 @@ class AudioMediaSessionCallback : MediaSession.Callback {
       Player.COMMAND_SEEK_TO_NEXT,
       Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> {
         try {
-          AudioControlsService.activeService?.currentPlayer?.notifyRemoteCommand("next")
+          AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("next")
         } catch (_: Exception) {}
         return MediaSession.ConnectionResult.RESULT_SUCCESS
       }
       Player.COMMAND_SEEK_TO_PREVIOUS,
       Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> {
         try {
-          AudioControlsService.activeService?.currentPlayer?.notifyRemoteCommand("previous")
+          AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("previous")
         } catch (_: Exception) {}
         return MediaSession.ConnectionResult.RESULT_SUCCESS
       }
@@ -921,12 +946,12 @@ class AudioMediaSessionCallback : MediaSession.Callback {
         if (session.player.isPlaying) {
           session.player.pause()
           try {
-            AudioControlsService.activeService?.currentPlayer?.notifyRemoteCommand("pause")
+            AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("pause")
           } catch (_: Exception) {}
         } else {
           session.player.play()
           try {
-            AudioControlsService.activeService?.currentPlayer?.notifyRemoteCommand("play")
+            AudioControlsService.activeService?.notifyCurrentPlayerRemoteCommand("play")
           } catch (_: Exception) {}
         }
         return MediaSession.ConnectionResult.RESULT_SUCCESS

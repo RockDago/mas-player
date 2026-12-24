@@ -7,7 +7,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { GLView, ExpoWebGLRenderingContext } from 'expo-gl';
-import Svg, { Text as SvgText } from 'react-native-svg';
+import Svg, { Defs, LinearGradient as SvgLinearGradient, Stop, Text as SvgText } from 'react-native-svg';
 import { beatStore } from '../services/beatStore';
 import { Track } from '../types/audio';
 
@@ -22,168 +22,164 @@ export interface OrbVisualizerProps {
 const REACTIVITY_GAIN = {
   low: 0.65,
   normal: 1.0,
-  ultra: 1.55,
+  ultra: 1.5,
 } as const;
 
+const NUM_BARS = 64;
+const BIN_PACK_COUNT = 16; // 16 vec4 = 64 spectral bars (GLES 2.0 safe)
+
 const UNIFORM_NAMES = [
-  'res',
-  't',
-  'energy',
-  'bass',
-  'mid',
-  'high',
-  'impact',
-  'shape',
-  'flame',
-  'burst',
+  'uRes',
+  'uTime',
+  'uEnergy',
+  'uBass',
+  'uMid',
+  'uHigh',
+  'uPulse',
+  'uDrift',
+  'uBins',
 ] as const;
 
 const VERTEX_SHADER = `
-attribute vec2 p;
+attribute vec2 aPos;
 void main() {
-  gl_Position = vec4(p, 0., 1.);
+  gl_Position = vec4(aPos, 0.0, 1.0);
 }
 `;
 
-// Shader GLSL exact de Procedural Fire V8 (avec fondu doux sur les bords pour s'intégrer au lecteur)
+// Clean Monochrome Radial Pill Visualizer (uniform rounded bars, crisp ring, clear gap)
 const FRAGMENT_SHADER = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
 precision mediump float;
 #endif
-uniform vec2 res;
-uniform float t, energy, bass, mid, high, impact, shape, flame, burst;
+
+uniform vec2 uRes;
+uniform float uTime;
+uniform float uEnergy;
+uniform float uBass;
+uniform float uMid;
+uniform float uHigh;
+uniform float uPulse;
+uniform float uDrift;
+uniform vec4 uBins[16];
+
 #define PI 3.14159265359
+#define TAU 6.28318530718
+#define BARS 60.0
 
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-}
-
-float noise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  f = f * f * (3. - 2. * f);
-  return mix(
-    mix(hash(i), hash(i + vec2(1., 0.)), f.x),
-    mix(hash(i + vec2(0., 1.)), hash(i + 1.), f.x),
-    f.y
-  );
-}
-
-float fb(vec2 p) {
-  float n = noise(p) * .57;
-  p = mat2(1.6, 1.2, -1.2, 1.6) * p;
-  n += noise(p) * .28;
-  p = mat2(1.6, 1.2, -1.2, 1.6) * p;
-  return n + noise(p) * .15;
-}
-
-vec3 palette(float a) {
-  float white = smoothstep(-.15, .65, cos(a - .35));
-  return mix(vec3(1., .19, .006), vec3(1., .88, .80), white);
-}
-
-const float coreRadius = .225;
-const vec3 coreColor = vec3(.012, .008, .009);
-
-float radius(float a) {
-  float petals = sin(a * 6. + t * .9) + .38 * sin(a * 3. - t * .65);
-  float teeth = sin(a * 23. + 2. * sin(a * 7. + t));
-  return coreRadius + bass * .029 + shape * (.036 + .011 * mid) * (.7 + .5 * petals)
-       + impact * (.012 + .007 * teeth + .005 * sin(a * 41. - t * 3.));
-}
-
-vec3 ring(vec2 p) {
-  float r = length(p), a = atan(p.y, p.x), d = r - radius(a);
-  vec3 col = palette(a);
-  float hot = .25 + .75 * pow(.5 + .5 * sin(a * 4. + .8), 5.);
-  float pixel = 1. / min(res.x, res.y);
-  float line = 1. - smoothstep(.0007, .0017 + pixel, abs(d));
-  float glow = exp(-abs(d) * 155.);
-  vec3 c = col * (line * (.6 + hot * 1.9) + glow * (.07 + hot * .45));
-  c += vec3(1., .93, .8) * line * hot * .65;
-
-  float fire = max(flame, burst);
-  if (d > -.006 && d < .49 && fire > .008) {
-    vec2 u = vec2(cos(a), sin(a));
-    float lobes = pow(.5 + .5 * sin(a * 5. + .5 * sin(a * 3.) + t * .7), 2.);
-    float sides = .4 + .6 * abs(u.x);
-    float len = (.057 + .235 * lobes) * flame * sides
-              + burst * (.07 + .12 * noise(u * 13. + t));
-    float z = max(0., d) / max(.001, len);
-    if (z < 1.) {
-      vec2 q = u * 5.5 + vec2(z * 2.0, -t * .42);
-      float n = fb(q);
-      float bend = fb(u * 3.3 + vec2(z * 1.8, t * .26));
-      float ribbon = sin(a * 15. + z * 7. + bend * 8. - t * 1.5 + sin(z * 4. + a * 3.));
-      float folds = pow(max(0., 1. - abs(ribbon)), 7.);
-      float fine = pow(max(0., 1. - abs(sin(a * 27. - z * 10. + n * 9. + t * 1.1))), 13.);
-      float envelope = (1. - z) * smoothstep(-.007, .012, d);
-      float body = smoothstep(.27, .76, n) * envelope;
-      float fil = (folds * .85 + fine * .35) * body;
-      float heat = (body * .78 + fil * 4.6) * fire;
-      c += col * heat * 1.8 + vec3(1., .75, .39) * pow(fil, 2.) * 2.;
-      c += col * exp(-abs(d) * 17.) * body * .23;
-
-      float ray = pow(max(0., sin(a * 67. + sin(a * 13.) * 4. + (bend - .5) * z * 3.)), 32.);
-      c += col * ray * burst * envelope * smoothstep(.0, .04, d) * (1.25 + high);
-    }
+float readBin(int idx) {
+  int i = idx < 0 ? 0 : (idx > 63 ? 63 : idx);
+  int vIdx = i / 4;
+  int cIdx = i - vIdx * 4;
+  vec4 v = vec4(0.0);
+  for (int k = 0; k < 16; k++) {
+    if (k == vIdx) v = uBins[k];
   }
-  return c * smoothstep(coreRadius, coreRadius + pixel, r);
+  if (cIdx == 0) return v.x;
+  if (cIdx == 1) return v.y;
+  if (cIdx == 2) return v.z;
+  return v.w;
+}
+
+float sampleBinMirrored(float normAngle) {
+  float sym = abs(normAngle * 2.0 - 1.0);
+  float fIdx = sym * 63.0;
+  int i0 = int(floor(fIdx));
+  int i1 = i0 + 1;
+  if (i1 > 63) i1 = 63;
+  float frac = fract(fIdx);
+  return mix(readBin(i0), readBin(i1), frac);
 }
 
 void main() {
-  vec2 p = (gl_FragCoord.xy - res * .5) / min(res.x, res.y);
-  p.y -= .025;
+  vec2 minRes = vec2(min(uRes.x, uRes.y));
+  vec2 p = (gl_FragCoord.xy - 0.5 * uRes) / minRes;
   float r = length(p);
-  if (r <= coreRadius) {
-    gl_FragColor = vec4(coreColor, 1.);
-    return;
+  float px = 1.0 / minRes.x;
+  float angle = atan(p.y, p.x);
+
+  // Subtle slow angular drift while playing (0 rad at bottom)
+  float normA = fract((angle + PI * 0.5 - uDrift) / TAU);
+
+  // Balanced proportions: crisp inner ring, clear dark gap, well-contained outer reach
+  float baseRadius = 0.180 + uBass * 0.012 + uPulse * 0.006;
+  float barInnerR = baseRadius + 0.030;
+  float minBarLen = 0.022;
+  float maxBarLen = 0.195;
+
+  // Strictly monochrome (uncolored) pure white / neutral silver / soft gray palette
+  vec3 colWhite  = vec3(1.00, 1.00, 1.00);
+  vec3 colSilver = vec3(0.84, 0.84, 0.84);
+  vec3 colMuted  = vec3(0.58, 0.58, 0.58);
+
+  vec3 col = vec3(0.0);
+  float alpha = 0.0;
+
+  // 1. 60 uniform rounded capsule (pill) radial bars with clean 50/50 spacing
+  float sector = normA * BARS;
+  float binIndex = floor(sector);
+  float binCenterNorm = (binIndex + 0.5) / BARS;
+  float barAngle = binCenterNorm * TAU - PI * 0.5 + uDrift;
+
+  float binVal = sampleBinMirrored(binCenterNorm);
+  float shapedBin = pow(clamp(binVal * 1.40, 0.0, 1.0), 0.88);
+  float barLen = minBarLen + shapedBin * maxBarLen;
+
+  // Exact point-to-segment SDF for uniform-width pills with semicircular rounded caps
+  vec2 dir = vec2(cos(barAngle), sin(barAngle));
+  vec2 segA = dir * barInnerR;
+  vec2 segB = dir * (barInnerR + barLen);
+  vec2 pa = p - segA;
+  vec2 ba = segB - segA;
+  float proj = clamp(dot(pa, ba) / max(0.00001, dot(ba, ba)), 0.0, 1.0);
+  float segDist = length(pa - ba * proj);
+
+  float halfWidth = 0.0054;
+  float capsuleMask = 1.0 - smoothstep(halfWidth - px * 0.9, halfWidth + px * 0.9, segDist);
+
+  // Subtle tight halo right around each pill (keeps gaps clean and dark, no foggy bloom)
+  float barHalo = exp(-max(0.0, segDist - halfWidth) * 145.0) * (0.09 + 0.16 * shapedBin);
+  col += colWhite * barHalo;
+  alpha = max(alpha, barHalo * 0.65);
+
+  if (capsuleMask > 0.001) {
+    // Clean neutral luminance gradient along bar length (muted root -> bright tip)
+    vec3 barCol = mix(colMuted, colSilver, smoothstep(0.0, 0.55, proj));
+    barCol = mix(barCol, colWhite, smoothstep(0.45, 1.0, proj));
+    float lum = 0.72 + 0.28 * shapedBin + 0.10 * uPulse;
+    col = mix(col, clamp(barCol * lum, 0.0, 1.0), capsuleMask);
+    alpha = max(alpha, capsuleMask * (0.78 + 0.22 * shapedBin));
   }
-  float outsideOrb = smoothstep(coreRadius, coreRadius + 1. / min(res.x, res.y), r);
 
-  vec3 c = vec3(0.0);
-  float cloud = fb(p * 5. + vec2(8.1, 2.4));
-  float detail = fb(p * 15. + vec2(4.7, 1.));
-  float haze = smoothstep(.38, .77, cloud * .75 + detail * .25);
-  float outer = smoothstep(.25, .43, r) * outsideOrb;
-  float ambient = exp(-abs(r - .46) * 3.);
-  c += vec3(.16, .032, .009) * haze * outer * ambient * (.6 + energy * 1.1);
-
-  float smoke = smoothstep(.40, .76, fb(vec2(p.x * 5., p.y * 13.) + 3.)) * exp(-pow((p.y + .35) * 9., 2.));
-  c += vec3(.095, .068, .055) * smoke * (.8 + flame * .7) * outsideOrb;
-  c += ring(p);
-
-  float floorY = -.385;
-  if (p.y < floorY) {
-    float depth = floorY - p.y;
-    vec2 v = vec2(
-      p.x * (1. + depth * .65) + (.008 + .032 * depth) * sin(depth * 320. + sin(p.x * 21.) * 4.),
-      floorY + depth * 4.4
-    );
-    vec3 reflection = ring(v);
-    float ripple = .2 + .8 * pow(.5 + .5 * sin(depth * 470. + noise(vec2(p.x * 18., depth * 38.)) * 6.), 4.);
-    c += reflection * ripple * exp(-depth * 6.) * (.85 + .35 * bass);
-    c += vec3(.09, .025, .009) * noise(vec2(p.x * 12., depth * 180.)) * exp(-depth * 9.) * .18;
+  // 2. Clean dark central disc behind the MAS wordmark
+  float discMask = 1.0 - smoothstep(baseRadius - px * 1.1, baseRadius + px * 1.1, r);
+  if (discMask > 0.001) {
+    float innerShade = 1.0 - smoothstep(0.0, baseRadius, r);
+    vec3 discCol = vec3(0.025, 0.025, 0.027) + vec3(0.015, 0.015, 0.016) * innerShade;
+    col = mix(col, discCol, discMask);
+    alpha = max(alpha, discMask * 0.94);
   }
 
-  vec2 grid = p * 105. - vec2(.32, 1.2) * t;
-  vec2 cell = floor(grid);
-  vec2 f = fract(grid) - vec2(hash(cell), hash(cell + 7.));
-  float spark = exp(-dot(f, f) * 120.) * step(.975, hash(cell + 19.)) * outer;
-  c += vec3(1., .23, .025) * spark * (.24 + burst * 2.);
+  // 3. Crisp thin glowing inner circle ring (tight halo, sharp core)
+  float ringDist = abs(r - baseRadius);
+  float ringCore = 1.0 - smoothstep(0.0018 - px * 0.5, 0.0028 + px * 0.8, ringDist);
+  float ringHalo = exp(-ringDist * 62.0) * (0.24 + uEnergy * 0.16 + uPulse * 0.14);
+  col += colWhite * ringHalo;
+  alpha = max(alpha, ringHalo * 0.75);
+  vec3 ringCol = mix(colSilver, colWhite, 0.65 + 0.35 * clamp(uEnergy + uPulse, 0.0, 1.0));
+  col = mix(col, ringCol, ringCore);
+  alpha = max(alpha, ringCore * 0.96);
 
-  float vign = exp(-max(0., r - .35) * 1.8);
-  c *= vign;
-  c = 1. - exp(-c * 1.45);
-  vec3 outCol = pow(c, vec3(.87));
+  // Smooth circular edge fade so nothing ever clips rectangularly
+  float uvFade = 1.0 - smoothstep(0.45, 0.495, r);
+  col *= uvFade;
+  alpha *= uvFade;
 
-  // Fondu doux aux bords + centre 100% transparent à l'intérieur du cercle
-  vec2 uv = gl_FragCoord.xy / res;
-  vec2 edge = min(uv, 1. - uv);
-  float edgeFade = smoothstep(0., .06, min(edge.x, edge.y));
-  vec3 backdrop = mix(coreColor, vec3(.030, .012, .009), outsideOrb);
-  gl_FragColor = vec4((backdrop + outCol) * edgeFade, edgeFade);
+  alpha = clamp(alpha, 0.0, 1.0);
+  col = clamp(col, 0.0, 1.0);
+  gl_FragColor = vec4(col, alpha);
 }
 `;
 
@@ -242,7 +238,7 @@ function initGLProgram(
     gl.STATIC_DRAW
   );
 
-  const pos = gl.getAttribLocation(program, 'p');
+  const pos = gl.getAttribLocation(program, 'aPos');
   gl.enableVertexAttribArray(pos);
   gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
 
@@ -259,7 +255,7 @@ function initGLProgram(
 }
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-function smoothExp(a: number, v: number, dt: number, up = 23, down = 7): number {
+function smoothExp(a: number, v: number, dt: number, up = 24, down = 7): number {
   return a + (v - a) * (1 - Math.exp(-dt * (v > a ? up : down)));
 }
 
@@ -273,6 +269,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
   const [layoutWidth, setLayoutWidth] = useState<number>(windowWidth || 360);
 
   const canvasRef = useRef<any>(null);
+  const wordmarkRef = useRef<any>(null);
   const glStateRef = useRef<GLState | null>(null);
 
   const isActiveRef = useRef(isActive);
@@ -306,7 +303,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
     let animId: number | null = null;
     let cancelled = false;
 
-    let quality = 0.9;
+    let quality = 1.0;
     let frames = 0;
     let report = 0;
     let slow = 0;
@@ -317,7 +314,7 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
       const webGl = canvas.getContext('webgl', {
         alpha: true,
         premultipliedAlpha: true,
-        antialias: false,
+        antialias: true,
         depth: false,
         stencil: false,
         powerPreference: 'high-performance',
@@ -338,23 +335,26 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
         canvas.height = targetH;
       }
       state.gl.viewport(0, 0, canvas.width, canvas.height);
-      if (state.uniforms.res) {
-        state.gl.uniform2f(state.uniforms.res, canvas.width, canvas.height);
+      if (state.uniforms.uRes) {
+        state.gl.uniform2f(state.uniforms.uRes, canvas.width, canvas.height);
       }
     };
 
-    // États de lissage exacts de Procedural Fire V8
-    let e = 0;
-    let s = 0;
-    let f = 0;
-    let b = 0;
-    let m = 0;
-    let h = 0;
-    let blast = 0;
+    // Pre-allocated typed buffers (zero GC pressure at 60fps)
+    const smoothBins = new Float32Array(NUM_BARS);
+    const coupledBins = new Float32Array(NUM_BARS);
+    const packedBins = new Float32Array(BIN_PACK_COUNT * 4);
+
+    let energy = 0;
+    let bass = 0;
+    let mid = 0;
+    let high = 0;
+    let pulse = 0;
+    let drift = 0;
     let phase = 0;
     let lastMs = 0;
     let lastBeatCount = -1;
-    let localBeat = 0;
+    let localPulse = 0;
 
     const stopLoop = () => {
       if (animId !== null) {
@@ -383,45 +383,113 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
 
       const beat = beatStore.read();
       const spec = beatStore.getSpectrumData();
+      const hasLiveSignal = playing && Date.now() - beatStore.lastPushAtMs < 350;
 
-      let B = 0;
-      let M = 0;
-      let H = 0;
-      let E = 0;
-      let S = 0;
-      let F = 0;
-      let P = 0;
+      let targetB = 0;
+      let targetM = 0;
+      let targetH = 0;
+      let targetE = 0;
 
-      if (playing && Date.now() - beatStore.lastPushAtMs < 300) {
-        B = clamp01(spec.bass * gain);
-        M = clamp01(spec.vocal * gain);
-        H = clamp01(spec.treble * gain);
-        E = clamp01(beat.energy * gain * .45 + B * .35 + M * .22 + H * .08);
+      if (hasLiveSignal) {
+        targetB = clamp01(spec.bass * gain);
+        targetM = clamp01(spec.vocal * gain);
+        targetH = clamp01(spec.treble * gain);
+        targetE = clamp01(beat.energy * gain * 0.45 + targetB * 0.35 + targetM * 0.22 + targetH * 0.08);
 
         if (lastBeatCount !== -1 && beat.beatCount > lastBeatCount) {
-          localBeat = clamp01(E * 0.65 + B * 0.55);
+          localPulse = Math.max(localPulse, clamp01(targetE * 0.72 + targetB * 0.58));
         }
         lastBeatCount = beat.beatCount;
 
-        localBeat = Math.max(localBeat * Math.exp(-dt * 6), beat.pulse * clamp01(B + E),
-          clamp01((B - b - .075) * 2.2));
-        P = clamp01(localBeat);
-        S = clamp01(E * 1.3 + M * .22);
-        F = clamp01((B * .85 + E * .35 - .24) * 1.65);
+        localPulse = Math.max(
+          localPulse * Math.exp(-dt * 4.5),
+          beat.pulse * clamp01(targetB * 0.75 + targetE * 0.45),
+          clamp01((targetB - bass - 0.07) * 2.4)
+        );
       } else {
-        localBeat = 0;
+        localPulse *= Math.exp(-dt * 5.0);
         lastBeatCount = beat.beatCount;
       }
 
-      e = smoothExp(e, E, dt);
-      s = smoothExp(s, S, dt, 19, 7);
-      f = smoothExp(f, F, dt, 24, 8);
-      b = smoothExp(b, B, dt);
-      m = smoothExp(m, M, dt);
-      h = smoothExp(h, H, dt);
-      blast = smoothExp(blast, P, dt, 45, 12);
+      energy = smoothExp(energy, targetE, dt, 22, 6);
+      bass = smoothExp(bass, targetB, dt, 32, 7.2);
+      mid = smoothExp(mid, targetM, dt, 24, 9);
+      high = smoothExp(high, targetH, dt, 36, 13);
+      pulse = smoothExp(pulse, clamp01(localPulse), dt, 42, 8.5);
+      phase += dt * (0.45 + energy * 1.15);
 
-      phase += dt * (0.25 + e * 1.6);
+      // Imperceptibly slow angular drift while playing (approx 2.6°/sec)
+      if (hasLiveSignal) {
+        drift = (drift + dt * (0.032 + energy * 0.045)) % (Math.PI * 2);
+      }
+
+      // Per-frequency ballistics: heavy bass, fluid vocals, crisp fast treble
+      const rawBins = spec.bins;
+      for (let i = 0; i < NUM_BARS; i++) {
+        let targetVal: number;
+        if (hasLiveSignal) {
+          targetVal = clamp01(rawBins[i] * gain);
+        } else {
+          // Gentle ambient breathing wave at rest
+          const wave =
+            0.030 +
+            0.022 * Math.sin(phase * 1.05 + i * 0.24) +
+            0.010 * Math.cos(phase * 0.65 - i * 0.41);
+          targetVal = Math.max(0.010, wave);
+        }
+
+        let upSpeed: number;
+        let downSpeed: number;
+        if (!hasLiveSignal) {
+          upSpeed = 4;
+          downSpeed = 3;
+        } else if (i < 14) {
+          // Sub-bass & kick: instant hit, weighty decay
+          upSpeed = 38;
+          downSpeed = 7.2;
+        } else if (i < 42) {
+          // Vocals & mids: fluid and expressive
+          upSpeed = 26;
+          downSpeed = 10.5;
+        } else {
+          // Treble & hi-hats: crisp and snappy
+          upSpeed = 36;
+          downSpeed = 14.5;
+        }
+
+        smoothBins[i] = smoothExp(smoothBins[i], targetVal, dt, upSpeed, downSpeed);
+      }
+
+      // Smooth spatial coupling across neighbors for fluid clustered waves
+      for (let i = 0; i < NUM_BARS; i++) {
+        const p2 = smoothBins[Math.max(0, i - 2)];
+        const p1 = smoothBins[Math.max(0, i - 1)];
+        const curr = smoothBins[i];
+        const n1 = smoothBins[Math.min(NUM_BARS - 1, i + 1)];
+        const n2 = smoothBins[Math.min(NUM_BARS - 1, i + 2)];
+        coupledBins[i] = curr * 0.52 + (p1 + n1) * 0.18 + (p2 + n2) * 0.06;
+        packedBins[i] = coupledBins[i];
+      }
+
+      // Subtle breathing scale on central wordmark (zero React re-renders)
+      if (wordmarkRef.current) {
+        const scale = 1 + bass * 0.055 + pulse * 0.035;
+        const opacity = 0.88 + Math.min(0.12, energy * 0.16);
+        if (Platform.OS === 'web') {
+          const el = wordmarkRef.current as HTMLElement;
+          if (el.style) {
+            el.style.transform = `scale(${scale.toFixed(4)})`;
+            el.style.opacity = opacity.toFixed(3);
+          }
+        } else if (typeof wordmarkRef.current.setNativeProps === 'function') {
+          wordmarkRef.current.setNativeProps({
+            style: {
+              transform: [{ scale }],
+              opacity,
+            },
+          });
+        }
+      }
 
       const state = glStateRef.current;
       if (!state) return;
@@ -432,20 +500,19 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
         const hBuf = gl.drawingBufferHeight;
         if (w <= 0 || hBuf <= 0) return;
         gl.viewport(0, 0, w, hBuf);
-        if (U.res) gl.uniform2f(U.res, w, hBuf);
+        if (U.uRes) gl.uniform2f(U.uRes, w, hBuf);
       } else {
         syncWebCanvasSize(state);
       }
 
-      if (U.t) gl.uniform1f(U.t, phase);
-      if (U.energy) gl.uniform1f(U.energy, e);
-      if (U.bass) gl.uniform1f(U.bass, b);
-      if (U.mid) gl.uniform1f(U.mid, m);
-      if (U.high) gl.uniform1f(U.high, h);
-      if (U.impact) gl.uniform1f(U.impact, blast);
-      if (U.shape) gl.uniform1f(U.shape, s);
-      if (U.flame) gl.uniform1f(U.flame, f);
-      if (U.burst) gl.uniform1f(U.burst, blast);
+      if (U.uTime) gl.uniform1f(U.uTime, phase);
+      if (U.uEnergy) gl.uniform1f(U.uEnergy, energy);
+      if (U.uBass) gl.uniform1f(U.uBass, bass);
+      if (U.uMid) gl.uniform1f(U.uMid, mid);
+      if (U.uHigh) gl.uniform1f(U.uHigh, high);
+      if (U.uPulse) gl.uniform1f(U.uPulse, pulse);
+      if (U.uDrift) gl.uniform1f(U.uDrift, drift);
+      if (U.uBins) gl.uniform4fv(U.uBins, packedBins);
 
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -453,16 +520,15 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
       if (isNative) {
         (gl as ExpoWebGLRenderingContext).endFrameEXP();
       } else {
-        // Auto-ajustement qualité pour garantir 60 FPS constants sur Web
         frames++;
         if (ms - report >= 1000) {
           const fps = (frames * 1000) / (ms - report);
           frames = 0;
           report = ms;
-          slow = fps < 55 ? slow + 1 : 0;
+          slow = fps < 52 ? slow + 1 : 0;
           fast = fps > 58 ? fast + 1 : 0;
-          if (slow >= 2 && quality > 0.5) {
-            quality = Math.max(0.5, quality * 0.85);
+          if (slow >= 2 && quality > 0.6) {
+            quality = Math.max(0.6, quality * 0.85);
             slow = 0;
           } else if (fast >= 6 && quality < 1.0) {
             quality = Math.min(1.0, quality + 0.05);
@@ -498,6 +564,8 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
     };
   }, []);
 
+  const minDim = Math.min(width, height);
+
   return (
     <View
       style={[styles.container, { height }]}
@@ -528,14 +596,35 @@ export const OrbVisualizer: React.FC<OrbVisualizerProps> = ({
           onContextCreate={handleNativeContextCreate}
         />
       )}
-      <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.wordmark,
-        { transform: [{ translateY: -Math.min(width, height) * .025 }] }]}>
-        <Svg width={Math.min(width, height) * .27} height={Math.min(width, height) * .13}
-          viewBox="0 0 106 48" accessible={false}>
-          <SvgText x="7" y="28" fill="#24140e" stroke="#c38759" strokeWidth=".9"
-            fontSize="34" fontWeight="900" fontStyle="italic" letterSpacing="2">MAS</SvgText>
-          <SvgText x="36" y="42" fill="#aa7958" fontSize="13" fontWeight="700"
-            fontStyle="italic" letterSpacing="3">MUSIC</SvgText>
+      <View
+        ref={wordmarkRef}
+        pointerEvents="none"
+        style={[StyleSheet.absoluteFill, styles.wordmark]}
+      >
+        <Svg
+          width={minDim * 0.25}
+          height={minDim * 0.12}
+          viewBox="0 0 120 44"
+          accessible={false}
+        >
+          <Defs>
+            <SvgLinearGradient id="masGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <Stop offset="0%" stopColor="#FFFFFF" />
+              <Stop offset="60%" stopColor="#E5E5E5" />
+              <Stop offset="100%" stopColor="#B8B8B8" />
+            </SvgLinearGradient>
+          </Defs>
+          <SvgText
+            x="60"
+            y="32"
+            textAnchor="middle"
+            fill="url(#masGrad)"
+            fontSize="34"
+            fontWeight="800"
+            letterSpacing="4.5"
+          >
+            MAS
+          </SvgText>
         </Svg>
       </View>
     </View>

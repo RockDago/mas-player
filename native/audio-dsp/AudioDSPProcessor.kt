@@ -129,8 +129,23 @@ class AudioDSPProcessor : BaseAudioProcessor() {
   private var combsR = Array(4) { DelayLine(1) }
   private var allpassesL = Array(2) { DelayLine(1) }
   private var allpassesR = Array(2) { DelayLine(1) }
+  private var preDelayL = DelayLine(1)
+  private var preDelayR = DelayLine(1)
   private var dampStateL = DoubleArray(4)
   private var dampStateR = DoubleArray(4)
+  private var wasReverbEnabled = false
+
+  // Filtre passe-haut 1er ordre sur le canal Side (basses centrees mono facon Atmos)
+  private var sideHpLastX = 0.0
+  private var sideHpLastY = 0.0
+  private var sideHpCoeff = 0.98
+
+  // Filtre passe-haut 1er ordre a l'entree de la reverb (evite le grave boueux)
+  private var revHpLastXL = 0.0
+  private var revHpLastYL = 0.0
+  private var revHpLastXR = 0.0
+  private var revHpLastYR = 0.0
+  private var revHpCoeff = 0.97
 
   override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
     if (inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT &&
@@ -151,6 +166,17 @@ class AudioDSPProcessor : BaseAudioProcessor() {
     combsR = arrayOf(delay(1139), delay(1211), delay(1300), delay(1379))
     allpassesL = arrayOf(delay(225), delay(341))
     allpassesR = arrayOf(delay(248), delay(364))
+    val preDelaySamples = max(1, (sampleRate * 0.012).roundToInt())
+    preDelayL = DelayLine(preDelaySamples)
+    preDelayR = DelayLine(preDelaySamples)
+
+    val safeRate = max(8000.0, sampleRate.toDouble())
+    sideHpCoeff = exp(-2.0 * PI * 150.0 / safeRate)
+    revHpCoeff = exp(-2.0 * PI * 180.0 / safeRate)
+    sideHpLastX = 0.0; sideHpLastY = 0.0
+    revHpLastXL = 0.0; revHpLastYL = 0.0
+    revHpLastXR = 0.0; revHpLastYR = 0.0
+    wasReverbEnabled = false
 
     configuredRevision = -1L
     return inputAudioFormat
@@ -190,6 +216,23 @@ class AudioDSPProcessor : BaseAudioProcessor() {
     val stereo = currentSettings.stereoExpansion
     val limit = currentSettings.limitEnabled
     val reverb = currentSettings.reverbEnabled
+    if (reverb && !wasReverbEnabled) {
+      for (c in 0 until 4) {
+        combsL[c].buffer.fill(0.0); combsL[c].index = 0
+        combsR[c].buffer.fill(0.0); combsR[c].index = 0
+      }
+      for (a in 0 until 2) {
+        allpassesL[a].buffer.fill(0.0); allpassesL[a].index = 0
+        allpassesR[a].buffer.fill(0.0); allpassesR[a].index = 0
+      }
+      preDelayL.buffer.fill(0.0); preDelayL.index = 0
+      preDelayR.buffer.fill(0.0); preDelayR.index = 0
+      dampStateL.fill(0.0)
+      dampStateR.fill(0.0)
+      revHpLastXL = 0.0; revHpLastYL = 0.0
+      revHpLastXR = 0.0; revHpLastYR = 0.0
+    }
+    wasReverbEnabled = reverb
     // Loi de duree : le knob pilote un RT60 de 0,30 s a 4,00 s (cf.
     // `reverbRt60Seconds` dans src/constants/presets.ts, la meme loi que celle
     // affichee dans l'interface et appliquee par le moteur web).
@@ -230,8 +273,18 @@ class AudioDSPProcessor : BaseAudioProcessor() {
 
       if (stereo != 0.0 && channelCount > 1) {
         val m = (l + r) * 0.5
-        var s = (l - r) * 0.5
-        s *= (1.0 + stereo)
+        val sRaw = (l - r) * 0.5
+        // Preservation mono du grave (facon Dolby Atmos) : seul le haut du
+        // spectre (> 150 Hz) est elargi afin de garder le kick/sub propre et centre.
+        val s = if (stereo > 0.0) {
+          val sHigh = sideHpCoeff * (sideHpLastY + sRaw - sideHpLastX)
+          sideHpLastX = sRaw
+          sideHpLastY = sHigh
+          val sLow = sRaw - sHigh
+          sLow + sHigh * (1.0 + stereo)
+        } else {
+          sRaw * (1.0 + stereo)
+        }
         l = m + s
         r = m - s
       }
@@ -242,11 +295,25 @@ class AudioDSPProcessor : BaseAudioProcessor() {
       }
 
       if (reverb && channelCount > 1) {
+        // Passe-haut ~180 Hz avant la reverb pour eviter un grave boueux
+        val hpL = revHpCoeff * (revHpLastYL + l - revHpLastXL)
+        revHpLastXL = l; revHpLastYL = hpL
+        val hpR = revHpCoeff * (revHpLastYR + r - revHpLastXR)
+        revHpLastXR = r; revHpLastYR = hpR
+
+        // Pre-delai de 12 ms (parite web) : preserve la nettete des transitoires
+        val pdL = preDelayL.buffer[preDelayL.index]
+        preDelayL.buffer[preDelayL.index] = hpL
+        preDelayL.index = (preDelayL.index + 1) % preDelayL.length
+        val pdR = preDelayR.buffer[preDelayR.index]
+        preDelayR.buffer[preDelayR.index] = hpR
+        preDelayR.index = (preDelayR.index + 1) % preDelayR.length
+
         var outL = 0.0
         var outR = 0.0
         for (c in 0 until 4) {
-          outL += combsL[c].processComb(l, roomSize, damp, dampStateL, c)
-          outR += combsR[c].processComb(r, roomSize, damp, dampStateR, c)
+          outL += combsL[c].processComb(pdL, roomSize, damp, dampStateL, c)
+          outR += combsR[c].processComb(pdR, roomSize, damp, dampStateR, c)
         }
         // Normalisation du wet : voir COMB_NORMALIZATION. Elle borne le gain du
         // reseau de peignes, que la somme des 4 laissait diverger quand le
@@ -327,9 +394,13 @@ class AudioDSPProcessor : BaseAudioProcessor() {
     var output = sample
     val states = channelStates[channel]
     for (i in 0 until 10) {
-      if (gains[i] == 0.0) continue
-      val c = coefficients[i]
       val s = states[i]
+      if (gains[i] == 0.0) {
+        s.z1 = 0.0
+        s.z2 = 0.0
+        continue
+      }
+      val c = coefficients[i]
       val out = (c.b0 * output) + s.z1
       s.z1 = (c.b1 * output) - (c.a1 * out) + s.z2
       s.z2 = (c.b2 * output) - (c.a2 * out)
