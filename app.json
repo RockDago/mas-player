@@ -2,7 +2,7 @@
   "expo": {
     "name": "MAS Player",
     "slug": "mas-player",
-    "version": "1.2.0",
+    "version": "1.3.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#000000",
@@ -59,7 +59,7 @@
             "enableMinifyInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true,
             "enablePngCrunchInReleaseBuilds": true,
-            "extraProguardRules": "-keep class com.swmansion.reanimated.** { *; }\n-keep class * extends expo.modules.kotlin.modules.Module { *; }\n-keep class expo.modules.audio.** { *; }\n-keep class expo.modules.audiodsp.** { *; }\n-keep class androidx.media3.** { *; }\n-keep class com.facebook.hermes.unicode.** { *; }\n-keep class com.facebook.jni.** { *; }",
+            "extraProguardRules": "-keep class com.swmansion.reanimated.** { *; }\n-keep class * extends expo.modules.kotlin.modules.Module { *; }\n-keep class expo.modules.audio.** { *; }\n-keep class expo.modules.audiodsp.** { *; }\n-keep class expo.modules.gl.** { *; }\n-keep class androidx.media3.** { *; }\n-keep class com.facebook.hermes.unicode.** { *; }\n-keep class com.facebook.jni.** { *; }",
             "packagingOptions": {
               "exclude": [
                 "lib/armeabi-v7a/**",

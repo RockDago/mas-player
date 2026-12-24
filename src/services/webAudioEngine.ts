@@ -135,8 +135,13 @@ function buildReverbImpulse(
     };
 
     let lowpass = 0;
+    let hpLastX = 0;
+    let hpLastY = 0;
+    // Passe-haut ~180 Hz sur l'impulsion : evite le grave boueux dans la reverb (parite natif / Atmos)
+    const hpCoeff = Math.exp((-2 * Math.PI * 180) / sampleRate);
     const tailSamples = Math.max(1, length - preDelaySamples);
     const decayPerSample = (3 * Math.log(10)) / (sampleRate * rt60);
+    let energySum = 0;
 
     for (let i = 0; i < length; i += 1) {
       if (i < preDelaySamples) {
@@ -150,7 +155,21 @@ function buildReverbImpulse(
       const absorption = 1 - highFrequencyAbsorption * t;
       // Filtre passe-bas modélisant l'absorption des hautes fréquences
       lowpass = lowpass * dampingCoefficient + noise() * (1 - dampingCoefficient);
-      data[i] = lowpass * envelope * absorption * wetGain;
+      const raw = lowpass * envelope * absorption;
+      // Filtre passe-haut ~180 Hz pour garder le sub-grave sec et centre
+      const highpassed = hpCoeff * (hpLastY + raw - hpLastX);
+      hpLastX = raw;
+      hpLastY = highpassed;
+      data[i] = highpassed;
+      energySum += highpassed * highpassed;
+    }
+
+    // Normalisation energetique explicite (comme `convolver.normalize = false`)
+    // suivie de la compensation de gain exacte pour une parite fiable.
+    const rmsScale = energySum > 1e-12 ? 1 / Math.sqrt(energySum) : 1;
+    const totalGain = rmsScale * wetGain;
+    for (let i = preDelaySamples; i < length; i += 1) {
+      data[i] *= totalGain;
     }
   }
   return impulse;
@@ -322,6 +341,7 @@ export class WebAudioEngine {
     // les gains dry/wet. Branchée en aval du Mid-Side, comme le natif, où le
     // Freeverb s'applique sur le signal déjà filtré, équilibré et mixé.
     const reverbConvolver = context.createConvolver();
+    reverbConvolver.normalize = false;
     const reverbWet = context.createGain();
     const reverbDry = context.createGain();
     const reverbMerger = context.createGain();

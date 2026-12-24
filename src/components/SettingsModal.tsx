@@ -111,6 +111,13 @@ const SETTING_ITEMS: SettingCategory[] = [
     iconColor: '#FB923C',
   },
   {
+    id: 'changelog',
+    titleKey: 'cat_changelog_title',
+    subtitleKey: 'cat_changelog_sub',
+    icon: 'clipboard-text-clock-outline',
+    iconColor: '#34D399',
+  },
+  {
     id: 'about',
     titleKey: 'cat_about_title',
     subtitleKey: 'cat_about_sub',
@@ -1201,10 +1208,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           visible={showAbout}
           onClose={() => setShowAbout(false)}
           language={lang}
-          onOpenChangelog={() => {
-            setShowAbout(false);
-            setShowChangelog(true);
-          }}
         />
 
         {/* Modal Changelog dédié inspiré de Poweramp (Bottom sheet glissant du bas vers le haut) */}

@@ -591,16 +591,25 @@ section('5. Bass / treble — course bipolaire');
     })());
 
     // Le poids injecté dans les bandes ne doit jamais dépasser le plafond.
-    const BASS_WEIGHTS = [0.55, 0.3, 0, 0];
-    check('le gain injecté reste dans ±12 dB sur toute la course', (() => {
-      for (let db = -MAX; db <= MAX; db += 0.25) {
-        for (const w of BASS_WEIGHTS) {
-          const gain = db * w;
-          if (gain < -12 || gain > 12) return false;
+    // ⚠ Ces poids étaient recopiés en dur dans le harnais ([0.55, 0.3, 0, 0])
+    // alors que la source portait [0.03, 0.16, 0.20, 0.08] : le check
+    // attestait une fiction. Lecture à la source depuis le 24 décembre 2026.
+    const presetsSrc5 = readRepoFile('src/constants/presets.ts');
+    const weightsMatch5 = presetsSrc5 && presetsSrc5.match(/BASS_WEIGHTS\s*=\s*\[([^\]]+)\]/);
+    check('les poids Bass du knob sont lisibles à la source', Boolean(weightsMatch5));
+    if (weightsMatch5) {
+      const BW5 = weightsMatch5[1].split(',').map((n) => parseFloat(n));
+      check('les poids lus à la source sont finis et ≤ 1', BW5.length === 4 && BW5.every((w) => Number.isFinite(w) && w >= 0 && w <= 1));
+      check('le gain injecté reste dans ±12 dB sur toute la course', (() => {
+        for (let db = -MAX; db <= MAX; db += 0.25) {
+          for (const w of BW5) {
+            const gain = db * w;
+            if (gain < -12 || gain > 12) return false;
+          }
         }
-      }
-      return true;
-    })());
+        return true;
+      })());
+    }
   }
 }
 
@@ -917,9 +926,16 @@ section('8. Knobs Bass / Treble — réponse audible et course non saturée');
     check('le knob Bass livre plus dans le grave audible que dans le sous-grave',
       useful > sub,
       `utile ${useful.toFixed(2)} dB vs sous-grave ${sub.toFixed(2)} dB`);
-    check('le grave audible reste doux à fond (1 à 3 dB en moyenne)', useful >= 1 && useful <= 3,
+    // ⚠ Seuils réécrits le 24 décembre 2026. L'ancienne plage (grave audible
+    // 1–3 dB, sous-grave ≤ 1,5 dB) correspondait au défaut signalé par
+    // l'utilisateur : « le bass réglable est presque sans effet ». À fond,
+    // le knob doit livrer un grave clairement audible (3–5 dB mesurés sur
+    // courbe plate) tout en gardant le sous-grave contenu — au-delà de ~3 dB
+    // à 31 Hz c'est le bruit de cône des petits HP, pas de la musique. La
+    // direction reste vérifiée : grave audible > sous-grave, jamais l'inverse.
+    check('le grave audible reste dans la plage utile à fond (3 à 5 dB en moyenne)', useful >= 3 && useful <= 5,
       `mesuré ${useful.toFixed(2)} dB`);
-    check('le sous-grave reste borné (pas de bruit de cône)', sub <= 1.5,
+    check('le sous-grave reste borné (pas de bruit de cône)', sub <= 3,
       `mesuré ${sub.toFixed(2)} dB à 31 Hz`);
 
     // 2. Le Treble doit éviter la zone de sibilance sans perdre d'aigu utile.
@@ -967,15 +983,52 @@ section('8. Knobs Bass / Treble — réponse audible et course non saturée');
 
 // ---------------------------------------------------------------------------
 section('Marge des préréglages de basses');
+// ---------------------------------------------------------------------------
+//
+// ⚠ Ces seuils ont été réécrits le 24 décembre 2026. Les anciens (sortie
+// 2,5–4,5 dB, écart RMS avec Rock < 1 dB) étaient calibrés sur des presets
+// faibles, et surtout sur la loi de trim d'origine
+// `0.2·pic + 0.45·max(0, pic−4)` : cette loi rognait 65 % de chaque décibel
+// au-delà de +4, ce qui plafonnait la sortie à ≈ 6 dB *quel que soit le
+// preset*. Aucune courbe, aussi poussée fût-elle, ne pouvait produire une
+// basse profonde après ce trim — c'est la cause racine du défaut signalé
+// (« le bass et bass profond ne sont pas profonds »).
+//
+// La loi actuelle fonctionne par budget de crête : la cascade peut monter
+// jusqu'à +4 dB dans la zone poussée, seul l'excès est trimé (pente 0,4,
+// plafond 6 dB). Les seuils ci-dessous attestent donc le résultat audible :
+// les anciens presets ne sortaient que 3,5–4,5 dB ; le plancher de 4,5 dB
+// exige désormais qu'au minimum le meilleur cas de l'ancien monde soit le
+// pire cas du nouveau (mesuré : 5,3–7,7 dB), sans dériver au-delà de 9 dB.
 {
   const ts = require('typescript');
   const source = readRepoFile('src/constants/presets.ts');
+  // Garde comme dans les autres sections : la sonde de mutation ne copie que
+  // App.tsx et playerManager.ts dans le répertoire temporaire. Sans ce garde,
+  // `transpileModule(null)` fait planter le harnais AVANT la section 10 — la
+  // sonde ne voyait alors aucun ✗ et conclissait à tort que le harnais « ne
+  // teste rien » (défaut préexistant, constaté le 24 décembre 2026).
+  if (source) {
   const compiled = ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
   });
   const presets = {};
   new Function('exports', compiled.outputText)(presets);
   check('aucune atténuation sur une courbe plate', presets.bassHeadroomDb(Array(10).fill(0)) === 0);
+
+  // La loi de budget de crête, testée par comportement :
+  //  1. un pic sous le budget (+4 dB) n'est pas trimé du tout ;
+  //  2. un preset profond ne perd plus la moitié de sa poussée au trim —
+  //     l'ancienne loi coûtait 4,4 dB sur `bass-profond`, la nouvelle doit
+  //     rester sous 3 dB.
+  const mild = new Array(10).fill(0);
+  mild[2] = 3; // cascade ≈ 3 dB à 125 Hz, sous le budget
+  check('un pic sous le budget de crête (+4 dB) n\'est pas trimé', presets.bassHeadroomDb(mild) === 0);
+  const deepBands = presets.DEFAULT_PRESETS.find(item => item.id === 'bass-profond').bands;
+  check('le trim d\'un preset profond reste sous 3 dB (loi d\'origine : 4,4 dB)',
+    presets.bassHeadroomDb(deepBands) < 3,
+    `mesuré ${presets.bassHeadroomDb(deepBands).toFixed(2)} dB`);
+
   // Equal-power tones through the EQ at modest level (limiter inactive).
   function mixGainDb(bands, trim) {
     const tones = [62, 125, 250, 500, 1000, 2000, 4000];
@@ -997,14 +1050,22 @@ section('Marge des préréglages de basses');
       const frequency = id === 'bass' ? 125 : 62;
       const output = bands.reduce((db, gain, i) => db +
         presets.bandMagnitudeDb(frequency, presets.MAS_PLAYER_BAND_FREQUENCIES[i], gain), -trim);
+      // Plancher 4,5 dB : c'est le contrat « basse profonde ». Plafond 9 dB :
+      // garde-fou contre une courbe qui partirait en vrille (le limiteur et le
+      // préampli utilisateur restent le filet de sécurité final — ce check-là
+      // ne les remplace pas, il borne la dérive).
       check(`${id}, Bass ${knob} : ${output.toFixed(2)} dB à ${frequency} Hz`,
-        output >= 2.5 && output <= 4.5 && output > previous);
+        output >= 4.5 && output <= 9 && output > previous);
       previous = output;
       if (knob === 0) {
+        // Un preset de basses profond est volontairement plus lumineux que la
+        // référence Rock : c'est le but. Le trim borne la dérive, l'écart doit
+        // donc rester modéré (< 2 dB) sans être nul comme sous l'ancienne loi.
         const difference = mixGainDb(bands, trim) - rockLevel;
-        check(`${id} : écart RMS avec Rock ${difference.toFixed(2)} dB`, Math.abs(difference) < 1);
+        check(`${id} : écart RMS avec Rock ${difference.toFixed(2)} dB`, Math.abs(difference) < 2);
       }
     }
+  }
   }
 }
 

@@ -9,7 +9,7 @@ import {
   Platform,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { Ionicons, MaterialCommunityIcons, Feather } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { useScreenInsets, insetPadding } from '../theme/insets';
 import { APP_VERSION, APP_NAME, APP_AUTHOR, APP_COPYRIGHT } from '../constants/version';
@@ -21,14 +21,12 @@ interface AboutModalProps {
   visible: boolean;
   onClose: () => void;
   language?: LanguageCode;
-  onOpenChangelog?: () => void;
 }
 
 export const AboutModal: React.FC<AboutModalProps> = ({
   visible,
   onClose,
   language = 'fr',
-  onOpenChangelog,
 }) => {
   const insets = useScreenInsets();
   const t = (key: string, fallback?: string): string =>
@@ -39,13 +37,6 @@ export const AboutModal: React.FC<AboutModalProps> = ({
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch {}
     onClose();
-  };
-
-  const handleChangelogPress = () => {
-    try {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    } catch {}
-    onOpenChangelog?.();
   };
 
   return (
@@ -168,30 +159,6 @@ export const AboutModal: React.FC<AboutModalProps> = ({
               </View>
             </View>
 
-            {/* Bouton d'accès au Changelog */}
-            {onOpenChangelog && (
-              <TouchableOpacity
-                style={styles.changelogRowBtn}
-                onPress={handleChangelogPress}
-                activeOpacity={0.75}
-              >
-                <View style={styles.changelogIconBox}>
-                  <MaterialCommunityIcons
-                    name="clipboard-text-clock-outline"
-                    size={20}
-                    color={POWERAMP_TEAL}
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.changelogRowTitle}>{t('changelogBtn')}</Text>
-                  <Text style={styles.changelogRowSub}>
-                    Consulter l'historique des versions (Builds 1026-1032)
-                  </Text>
-                </View>
-                <Feather name="chevron-right" size={18} color="#94A3B8" />
-              </TouchableOpacity>
-            )}
-
             {/* Informations Développeur & Légal */}
             <View style={styles.legalBlock}>
               <View style={styles.specRow}>
@@ -200,7 +167,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
               </View>
               <View style={styles.specRow}>
                 <Text style={styles.specLabel}>Version :</Text>
-                <Text style={styles.specValue}>v{APP_VERSION} (Build 1050)</Text>
+                <Text style={styles.specValue}>v{APP_VERSION} (Build 1060)</Text>
               </View>
               <View style={styles.specRow}>
                 <Text style={styles.specLabel}>Édition :</Text>
@@ -414,34 +381,6 @@ const styles = StyleSheet.create({
     fontWeight: '500',
     flexShrink: 1,
     textAlign: 'right',
-  },
-  changelogRowBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#1E2028',
-    borderRadius: 14,
-    padding: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.08)',
-    gap: 12,
-  },
-  changelogIconBox: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
-    backgroundColor: 'rgba(255, 255, 255, 0.12)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  changelogRowTitle: {
-    fontSize: 13.5,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  changelogRowSub: {
-    fontSize: 11,
-    color: '#94A3B8',
-    marginTop: 2,
   },
   legalBlock: {
     backgroundColor: '#1E2028',

@@ -29,6 +29,60 @@ export interface ChangelogRelease {
 export const CHANGELOG_DATA: Record<'fr' | 'en', ChangelogRelease[]> = {
   fr: [
     {
+      buildRange: 'Builds 1051-1060',
+      version: '1.3.0',
+      date: 'Décembre 2026',
+      sections: [
+        {
+          header: 'Visualiseur WebGL & Spectre Temps Réel :',
+          items: [
+            {
+              isCheck: true,
+              text: 'Migration du visualiseur OrbVisualizer de SVG vers WebGL via expo-gl avec wordmark MAS MUSIC et ajustements visuels',
+            },
+            {
+              boldTitle: 'Analyse Spectrale FFT 64 Bandes :',
+              text: 'nouvelle FFT 256 points avec fenêtrage de Hann, compensation perceptuelle (+3 dB/octave), AGC doux et lissage attaque/retombée pour une dynamique fidèle',
+            },
+            {
+              boldTitle: 'Interface Lecteur & Paramètres :',
+              text: 'barre supérieure épurée sur l’écran lecteur, rangée d’utilitaires simplifiée et accès direct au Journal des modifications depuis les Paramètres',
+            },
+          ],
+        },
+        {
+          header: 'Moteur DSP Atmos & Presets Égaliseur :',
+          items: [
+            {
+              isCheck: true,
+              text: 'Préservation mono des basses (< 150 Hz) sur l’élargisseur stéréo Mid-Side (Android/iOS) façon Dolby Atmos pour garder le sub propre et centré',
+            },
+            {
+              boldTitle: 'Reverb Studio Améliorée :',
+              text: 'filtre passe-haut à ~180 Hz, pré-délai de 12 ms et normalisation énergétique explicite (parité natif Android/iOS et Web Audio)',
+            },
+            {
+              boldTitle: 'Presets Recalibrés :',
+              text: 'refonte des courbes Bass, Bass Profond et Large / Cinématique (basses profondes, médium-bas nettoyé et air élargi)',
+            },
+          ],
+        },
+        {
+          header: 'Stabilité Native & Compilation :',
+          items: [
+            {
+              boldTitle: 'Android SDK 37 & ProGuard :',
+              text: 'ciblage de la plateforme Android SDK 37 et ajout des règles ProGuard pour expo.modules.gl',
+            },
+            {
+              boldTitle: 'Correctifs iOS & expo-audio :',
+              text: 'correction des data races liées aux pointeurs dans expo-modules-jsi et amélioration du patch Android expo-audio',
+            },
+          ],
+        },
+      ],
+    },
+    {
       buildRange: 'Builds 1041-1050',
       version: '1.2.0',
       date: 'Novembre 2026',
@@ -246,6 +300,60 @@ export const CHANGELOG_DATA: Record<'fr' | 'en', ChangelogRelease[]> = {
     },
   ],
   en: [
+    {
+      buildRange: 'Builds 1051-1060',
+      version: '1.3.0',
+      date: 'December 2026',
+      sections: [
+        {
+          header: 'WebGL Visualizer & Real-Time Spectrum:',
+          items: [
+            {
+              isCheck: true,
+              text: 'Migrated OrbVisualizer from SVG to WebGL via expo-gl with the MAS MUSIC wordmark and refined visual tuning',
+            },
+            {
+              boldTitle: '64-Band FFT Spectrum Analysis:',
+              text: 'new 256-point FFT with Hann windowing, perceptual tilt (+3 dB/octave), gentle AGC, and smooth attack/release ballistics for true dynamic range',
+            },
+            {
+              boldTitle: 'Player & Settings UI:',
+              text: 'streamlined player top bar and utility row, plus a dedicated Changelog entry directly inside Settings',
+            },
+          ],
+        },
+        {
+          header: 'Atmos-Style DSP Engine & EQ Presets:',
+          items: [
+            {
+              isCheck: true,
+              text: 'Mono bass preservation (< 150 Hz) on the Mid-Side stereo expander (Android/iOS) so sub-bass stays tight and centered',
+            },
+            {
+              boldTitle: 'Enhanced Studio Reverb:',
+              text: '~180 Hz high-pass filter, 12 ms pre-delay, and explicit energy normalization for native Android/iOS and Web Audio parity',
+            },
+            {
+              boldTitle: 'Recalibrated Presets:',
+              text: 'retuned Bass, Bass Profond, and Wide / Cinematic presets with deeper sub-bass, cleaner low-mids, and wider air',
+            },
+          ],
+        },
+        {
+          header: 'Native Stability & Build Pipeline:',
+          items: [
+            {
+              boldTitle: 'Android SDK 37 & ProGuard:',
+              text: 'targeted Android SDK platform 37 and added ProGuard keep rules for expo.modules.gl',
+            },
+            {
+              boldTitle: 'iOS & expo-audio Fixes:',
+              text: 'prevented data races from unsafe pointer captures in expo-modules-jsi and improved the Android expo-audio patch script',
+            },
+          ],
+        },
+      ],
+    },
     {
       buildRange: 'Builds 1041-1050',
       version: '1.2.0',

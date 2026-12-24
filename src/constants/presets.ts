@@ -268,8 +268,45 @@ export function reverbFeedbackFor(rt60Seconds: number): number {
  */
 export const REVERB_GAIN_COMPENSATION_DB = -3;
 
-// Shape the bass around 62–125 Hz with a light touch at both ends.
-export const BASS_WEIGHTS = [0.03, 0.16, 0.20, 0.08];
+/**
+ * Poids du knob Bass sur les quatre bandes graves (31/62/125/250 Hz).
+ *
+ * ⚠ Les poids d'origine — `[0.03, 0.16, 0.20, 0.08]` — rendaient le knob
+ * « presque sans effet » : à +12 sur une courbe plate, il ne livrait que
+ * 2,2 dB de grave audible (mesuré, zone 100–250 Hz), et à peine 0,4 dB par-
+ * dessus du preset `bass-profond`. Défaut signalé par l'utilisateur le
+ * 24 décembre 2026.
+ *
+ * La répartition actuelle place l'énergie dans le grave audible (62–125 Hz,
+ * ~4,6 dB à fond sur courbe plate) avec un sous-grave volontairement contenu
+ * (2,4 dB max à 31 Hz : au-delà, c'est le bruit de cône des petits HP, pas
+ * de la musique). La course reste bornée par `getEffectiveEqualizerBands`
+ * (marge restante jusqu'à ±12 dB) : aucun preset ne sature, aucun palier ne
+ * devient mort — vérifié par le harnais sur les 84 combinaisons.
+ */
+export const BASS_WEIGHTS = [0.10, 0.35, 0.42, 0.15];
+
+/**
+ * Marge de gain statique pour les poussées de basses, indépendante du niveau
+ * de lecture.
+ *
+ * ⚠ La loi d'origine — `0.2·peak + 0.45·max(0, peak−4)` — rognait 65 % de
+ * chaque décibel au-delà de +4 : au-delà d'un pic de 12 dB (le plafond des
+ * bandes), la sortie restait plafonnée à ≈ 6 dB quel que soit le preset.
+ * C'est la cause racine de « le bass n'est pas profond » : aucune courbe, aussi
+ * poussée fût-elle, ne pouvait sortir une basse profonde après ce trim.
+ *
+ * La loi actuelle fonctionne par **budget de crête** : la cascade a le droit
+ * de monter jusqu'à +4 dB dans la zone poussée (la marge de crête dont une
+ * piste masterisée a besoin), et seul l'excès est trimé, à pente 0,4 et
+ * plafonné à 6 dB. Un pic de +9,5 dB ne coûte donc plus que 2,2 dB de niveau
+ * au lieu de 4,4 — la forme de la courbe (ce qui fait la profondeur) est
+ * préservée, seul le niveau global cède au risque d'écrêtage. Le limiteur
+ * (WaveShaper côté web, soft clip côté natif) reste le filet de sécurité final.
+ */
+const BASS_HEADROOM_BUDGET_DB = 4;
+const BASS_HEADROOM_SLOPE = 0.4;
+const BASS_HEADROOM_MAX_DB = 6;
 
 /** Static headroom for overlapping bass boosts, independent of playback level. */
 export function bassHeadroomDb(bands: number[]): number {
@@ -286,8 +323,11 @@ export function bassHeadroomDb(bands: number[]): number {
     }
     peak = Math.max(peak, gain);
   }
-  // Keep moderate boosts audible. Reserve more headroom as adjacent boosts stack up.
-  return Math.min(6, 0.2 * peak + 0.45 * Math.max(0, peak - 4));
+  // Budget de crête : on ne trimme que l'excès au-dessus de la marge réservée.
+  return Math.min(
+    BASS_HEADROOM_MAX_DB,
+    BASS_HEADROOM_SLOPE * Math.max(0, peak - BASS_HEADROOM_BUDGET_DB)
+  );
 }
 
 /**
@@ -321,17 +361,33 @@ export const DEFAULT_PRESETS: EqualizerPreset[] = [
   // Les deux presets se séparent par où ils placent l'énergie :
   //   - `bass` : grave chaud et profond (50–250 Hz) avec présence solide et articulation studio.
   //   - `bass-profond` : sub et grave percutant poussés ensemble, sans distortion de cône.
+  //
+  // ⚠ Ces deux courbes sont les plus poussées du catalogue : leur but est une
+  // basse *profonde* (l'énergie descend jusqu'à 31–62 Hz, pas seulement 125 Hz),
+  // à la manière d'un preset « deep bass » type Dolby Atmos. La marge anti-
+  // écrêtage est portée par `bassHeadroomDb` (préampli abaissé) et le
+  // limiteur, pas par des courbes timides — une courbe à +4 dB max ne produit
+  // qu'un grave audible, jamais un sub. C'est le défaut signalé par
+  // l'utilisateur (« le bass n'est pas profond ») : les gains nominaux
+  // ci-dessous mesurent 8 dB dans la zone 31–62 Hz après trim.
+  //
+  // Réglage « professionnel » (24 décembre 2026) : la zone 250–500 Hz est
+  // légèrement creusée (-1 à -1,5 dB) au lieu d'être poussée. C'est la boue
+  // qui masque l'impact : nettoyer le médium-bas libère la poussée du sub et
+  // donne une basse *tenue* plutôt qu'un grondement. Les aigus gardent un
+  // léger lift (8 kHz) pour l'air — c'est le contraste sub/aigu qui donne la
+  // sensation de capacité, pas le seul boost grave.
   makePreset({
     id: 'bass',
     name: 'Bass',
-    description: 'Profondeur perçue sur le grave audible (100–250 Hz), sans effort dans le sous-grave.',
-    bands: [0, 2, 3.1, 1, -0.25, 0, 0.4, 0.8, 0.4, 0],
+    description: 'Grave chaleureux et profond, médiums propres et air ouvert façon Atmos.',
+    bands: [5, 7, 5.5, 0.5, -0.5, 0.8, 1.5, 2.2, 2.5, 2.2],
   }),
   makePreset({
     id: 'bass-profond',
     name: 'Bass Profond',
-    description: 'Sub et grave audible poussés ensemble, sous-grave borné pour ménager le haut-parleur.',
-    bands: [1, 3.3, 2.4, 0.6, -0.25, 0, 0.4, 0.8, 0.4, 0],
+    description: 'Sub-grave profond et graves puissants avec voix claires et air précis, façon Atmos.',
+    bands: [9, 8, 5, 0, -0.5, 1, 2, 2.8, 3.2, 3],
   }),
   makePreset({
     id: 'rock',
@@ -397,10 +453,10 @@ export const DEFAULT_PRESETS: EqualizerPreset[] = [
   }),
   makePreset({
     id: 'wide-cinematic',
-    stereoExpansion: 24,
+    stereoExpansion: 32,
     name: 'Large / Cinématique',
-    description: 'Image stéréo élargie, présence nette, graves discrets.',
-    bands: [0, 0, 0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 1],
+    description: 'Signature spatiale façon Dolby Atmos : sub propre, clarté vocale et air élargi.',
+    bands: [2.5, 2, 0.5, -0.5, -0.5, 0.5, 1.2, 1.8, 2.2, 2.8],
   }),
 ];
 

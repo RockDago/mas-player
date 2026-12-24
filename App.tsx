@@ -1465,11 +1465,12 @@ hasTrackRef.current = hasTrack;
               bounces={false}
               scrollEnabled={screenHeight < 620}
             >
-              {/* Top Bar on Player Screen: Down Chevron (Library) & 3-Dots (Menu) */}
+              {/* Top Bar on Player Screen: 3-Dots (Menu) */}
               <View
                 style={[
                   styles.topPlayerBar,
                   {
+                    justifyContent: 'flex-end',
                     paddingHorizontal: horizontalPadding,
                     paddingTop:
                       Platform.OS === 'android'
@@ -1481,14 +1482,6 @@ hasTrackRef.current = hasTrack;
                 ]}
               >
                 <TouchableOpacity
-                  onPress={() => setCurrentTab('library')}
-                  style={styles.topCircleBtn}
-                  activeOpacity={0.75}
-                >
-                  <Ionicons name="chevron-down" size={20} color="#E5E7EB" />
-                </TouchableOpacity>
-
-                <TouchableOpacity
                   onPress={() => (hasTrack ? openTrackAction(currentTrack) : setIsSettingsVisible(true))}
                   style={styles.topCircleBtn}
                   activeOpacity={0.75}
@@ -1497,7 +1490,7 @@ hasTrackRef.current = hasTrack;
                 </TouchableOpacity>
               </View>
 
-              {/* Main Visualizer Area: Procedural Fire V8 */}
+              {/* Main Visualizer Area: Precision Radial Spectrum Analyzer */}
               <View
                 style={[
                   styles.centerStage,
@@ -1582,7 +1575,7 @@ hasTrackRef.current = hasTrack;
                 </View>
               </View>
 
-              {/* Quick Utility Pill Buttons Row: EQ, Timer/Queue, Repeat, Shuffle */}
+              {/* Quick Utility Pill Buttons Row: Timer/Queue, Repeat, Shuffle */}
               <Animated.View
                 {...fadePanHandlers}
                 style={[
@@ -1595,22 +1588,6 @@ hasTrackRef.current = hasTrack;
                 ]}
               >
                 <View style={styles.pillsSubgroup}>
-                  <TouchableOpacity
-                    onPress={() => setCurrentTab('equalizer')}
-                    style={[
-                      styles.utilityPill,
-                      dsp.enabled && styles.utilityPillActive,
-                      isShortScreen && { paddingVertical: 6, paddingHorizontal: 12 },
-                    ]}
-                    activeOpacity={0.7}
-                  >
-                    <MaterialCommunityIcons
-                      name="equalizer"
-                      size={isShortScreen ? 17 : 19}
-                      color={dsp.enabled ? '#FFFFFF' : '#9CA3AF'}
-                    />
-                  </TouchableOpacity>
-
                   <TouchableOpacity
                     onPress={() => {
                       try {
